@@ -1,0 +1,6 @@
+{
+  "rust-analyzer.runnables.extraArgs": [
+    "--release"
+  ],
+  "genie.editCode.defaultDiffViewMode": "side-by-side"
+}
