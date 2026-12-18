@@ -13,3 +13,7 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
+# 本地 AI 助手临时产物与配置
+.archify/
+.claude/
+.cursor/
