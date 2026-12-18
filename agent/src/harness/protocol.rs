@@ -1,0 +1,295 @@
+//! stdio 行分隔 JSON 协议（与 harness/src/opencopilet_harness/protocol.py 对拍）。
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// 模型三件套（Rust 侧配置权威，随请求传参）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSpec {
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+}
+
+/// 一个 MCP 服务（mcp.json 归一化后形态）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerSpec {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
+}
+
+/// 停止条件（默认：轮数 50 / 超时 15min / 子 agent 深度 1）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopConditions {
+    #[serde(default = "default_max_rounds")]
+    pub max_rounds: u32,
+    #[serde(default = "default_timeout_sec")]
+    pub timeout_sec: u64,
+    #[serde(default = "default_subagent_depth")]
+    pub subagent_depth: u32,
+}
+
+fn default_max_rounds() -> u32 {
+    50
+}
+fn default_timeout_sec() -> u64 {
+    900
+}
+fn default_subagent_depth() -> u32 {
+    1
+}
+
+impl Default for StopConditions {
+    fn default() -> Self {
+        Self {
+            max_rounds: default_max_rounds(),
+            timeout_sec: default_timeout_sec(),
+            subagent_depth: default_subagent_depth(),
+        }
+    }
+}
+
+/// 一条对话消息（完整历史随请求回放）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String, // user | assistant
+    pub content: String,
+}
+
+/// chat 请求（Rust → Python 的一行 JSON）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatRequest {
+    /// 消息类型，恒为 "request"。
+    #[serde(rename = "type")]
+    pub kind: String, // "request"
+    /// 请求 id（事件回传时关联）。
+    pub id: String,
+    /// 管理动作：chat | ping | task.create | task.list | task.delete | task.set_model | task.messages
+    pub action: String,
+    /// chat 动作的参数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<ChatMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServerSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dangerous_tools: Vec<String>,
+    #[serde(default)]
+    pub stop: StopConditions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u64>,
+    /// 管理动作的负载（task.create 的 title 等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+impl ChatRequest {
+    /// 构造 chat 请求。
+    pub fn chat(
+        id: impl Into<String>,
+        model: ModelSpec,
+        messages: Vec<ChatMessage>,
+        workspace_root: impl Into<String>,
+        mcp_servers: Vec<McpServerSpec>,
+        dangerous_tools: Vec<String>,
+        stop: StopConditions,
+        task_id: Option<u64>,
+    ) -> Self {
+        Self {
+            kind: "request".into(),
+            id: id.into(),
+            action: "chat".into(),
+            model: Some(model),
+            messages,
+            workspace_root: Some(workspace_root.into()),
+            mcp_servers,
+            dangerous_tools,
+            stop,
+            task_id,
+            payload: None,
+        }
+    }
+
+    /// 构造管理动作请求（ping / task.*）。
+    pub fn manage(id: impl Into<String>, action: impl Into<String>, payload: Option<Value>) -> Self {
+        Self {
+            kind: "request".into(),
+            id: id.into(),
+            action: action.into(),
+            model: None,
+            messages: Vec::new(),
+            workspace_root: None,
+            mcp_servers: Vec::new(),
+            dangerous_tools: Vec::new(),
+            stop: StopConditions::default(),
+            task_id: None,
+            payload,
+        }
+    }
+
+    /// 序列化为一行（不含换行符）。
+    pub fn to_line(&self) -> Result<String> {
+        serde_json::to_string(self).context("序列化请求失败")
+    }
+}
+
+/// Python → Rust 的一行事件。
+#[derive(Debug, Clone, Deserialize)]
+pub struct HarnessEvent {
+    /// 事件类型：token | tool_call | tool_result | todos_update | subagent_start
+    /// | subagent_done | confirm_request | done | error | result
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+    /// done：最终回答。
+    #[serde(default)]
+    pub answer: Option<String>,
+    /// error / result(ok=false)：错误信息。
+    #[serde(default)]
+    pub message: Option<String>,
+    /// token：增量文本。
+    #[serde(default)]
+    pub text: Option<String>,
+    /// confirm_request / tool_call 等：负载。
+    #[serde(default)]
+    pub confirm_id: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// result：管理动作结果。
+    #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default)]
+    pub data: Option<Value>,
+    /// 过程事件：工具/子 agent 名。
+    #[serde(default)]
+    pub name: Option<String>,
+    /// tool_result：是否成功。
+    #[serde(default)]
+    pub tool_ok: Option<bool>,
+    /// tool_result / tool_call：结果文本或参数 JSON。
+    #[serde(default)]
+    pub result: Option<String>,
+    /// tool_call：参数。
+    #[serde(default)]
+    pub args: Option<Value>,
+    /// todos_update：清单。
+    #[serde(default)]
+    pub todos: Option<Value>,
+}
+
+/// 解析一行事件。
+pub fn parse_event_line(line: &str) -> Result<HarnessEvent> {
+    serde_json::from_str(line).with_context(|| format!("解析事件行失败：{line}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_request_line_matches_python_contract() {
+        let req = ChatRequest::chat(
+            "req-1",
+            ModelSpec {
+                name: "gpt-4o".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk".into(),
+            },
+            vec![ChatMessage {
+                role: "user".into(),
+                content: "你好".into(),
+            }],
+            "/tmp/ws",
+            vec![McpServerSpec {
+                name: "github".into(),
+                url: "https://api.githubcopilot.com/mcp/".into(),
+                headers: [("Authorization".to_string(), "Bearer t".to_string())]
+                    .into_iter()
+                    .collect(),
+            }],
+            vec!["write_file".into(), "shell".into()],
+            StopConditions::default(),
+            Some(7),
+        );
+        let line = req.to_line().unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["type"], "request");
+        assert_eq!(v["id"], "req-1");
+        assert_eq!(v["action"], "chat");
+        assert_eq!(v["model"]["name"], "gpt-4o");
+        assert_eq!(v["messages"][0]["role"], "user");
+        assert_eq!(v["workspace_root"], "/tmp/ws");
+        assert_eq!(v["mcp_servers"][0]["headers"]["Authorization"], "Bearer t");
+        assert_eq!(v["dangerous_tools"][0], "write_file");
+        assert_eq!(v["stop"]["max_rounds"], 50);
+        assert_eq!(v["stop"]["timeout_sec"], 900);
+        assert_eq!(v["stop"]["subagent_depth"], 1);
+        assert_eq!(v["task_id"], 7);
+    }
+
+    #[test]
+    fn manage_request_has_no_chat_fields() {
+        let req = ChatRequest::manage(
+            "m1",
+            "task.create",
+            Some(serde_json::json!({"title": "任务", "model_name": null})),
+        );
+        let v: Value = serde_json::from_str(&req.to_line().unwrap()).unwrap();
+        assert_eq!(v["action"], "task.create");
+        assert!(v["model"].is_null(), "管理动作不携带 model");
+        assert!(v.get("messages").is_none(), "空 messages 不序列化");
+    }
+
+    #[test]
+    fn parse_done_event() {
+        let ev = parse_event_line(r#"{"type":"done","id":"r1","answer":"答案"}"#).unwrap();
+        assert_eq!(ev.kind, "done");
+        assert_eq!(ev.answer.as_deref(), Some("答案"));
+    }
+
+    #[test]
+    fn parse_error_event() {
+        let ev = parse_event_line(
+            r#"{"type":"error","id":"r1","message":"执行失败：Connection error."}"#,
+        )
+        .unwrap();
+        assert_eq!(ev.kind, "error");
+        assert!(ev.message.unwrap().contains("Connection error"));
+    }
+
+    #[test]
+    fn parse_process_events() {
+        for (line, kind) in [
+            (r#"{"type":"token","id":"r1","text":"你"}"#, "token"),
+            (
+                r#"{"type":"confirm_request","id":"r1","confirm_id":"c1","summary":"shell: rm"}"#,
+                "confirm_request",
+            ),
+            (
+                r#"{"type":"todos_update","id":"r1","todos":[{"content":"a","status":"pending"}]}"#,
+                "todos_update",
+            ),
+            (
+                r#"{"type":"subagent_start","id":"r1","task":"写测试"}"#,
+                "subagent_start",
+            ),
+            (
+                r#"{"type":"tool_result","id":"r1","name":"shell","ok":true,"result":"ok"}"#,
+                "tool_result",
+            ),
+            (
+                r#"{"type":"result","id":"m1","ok":true,"data":[{"id":1}]}"#,
+                "result",
+            ),
+        ] {
+            let ev = parse_event_line(line).unwrap();
+            assert_eq!(ev.kind, kind, "line: {line}");
+        }
+    }
+}

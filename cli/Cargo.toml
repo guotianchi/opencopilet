@@ -1,0 +1,21 @@
+[package]
+name = "mcpilot-cli"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "mcpilot_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "opencopilet"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+mcpilot-common = { path = "../common" }
+mcpilot-agent = { path = "../agent" }
+mcpilot-mcp = { path = "../mcp" }
+serde_json.workspace = true
+tokio.workspace = true

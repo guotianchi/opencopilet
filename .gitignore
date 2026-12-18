@@ -1,1 +1,15 @@
 /target
+changes/**/.superpowers/
+# 本地凭据与配置，防止误提交
+config.toml
+mcpilot.config.toml
+*.token
+.env
+# Python harness 虚拟环境与缓存
+harness/.venv/
+__pycache__/
+*.pyc
+# 本地存储数据库
+*.db
+*.db-shm
+*.db-wal

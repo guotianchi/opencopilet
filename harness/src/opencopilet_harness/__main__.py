@@ -1,0 +1,185 @@
+"""入口：无参 = 单次模式；--serve = 常驻模式（GUI 用）。
+
+单次：stdin 一行请求 → stdout 事件流 → 退出。
+常驻：asyncio 读循环持续收请求（chat / ping / task.* 管理动作）。
+stdin 是唯一输入源：请求行与 confirm_response 都从同一个读循环分派，
+避免两个读者抢数据。确认挂起期间 ping 仍会响应（chat 在执行线程）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+
+from .agent_factory import build_agent, run_streaming
+from .confirm import ConfirmBridge
+from .protocol import decode_line, event_error, result_err, result_ok
+
+
+def _handle_manage(req, storage) -> str:
+    """task.create / task.list / task.delete / task.set_model / task.messages / ping。"""
+    payload = req.payload if isinstance(req.payload, dict) else {}
+    if req.action == "ping":
+        return result_ok(req.id, {"ok": True})
+    if req.action == "task.create":
+        task = storage.create_task(
+            str(payload.get("title", "新任务")),
+            payload.get("model_name"),
+        )
+        return result_ok(req.id, task)
+    if req.action == "task.list":
+        return result_ok(req.id, storage.list_tasks())
+    if req.action == "task.delete":
+        ok = storage.delete_task(int(payload.get("id", 0)))
+        return result_ok(req.id, {"deleted": ok})
+    if req.action == "task.set_model":
+        ok = storage.set_model(int(payload.get("id", 0)), payload.get("model_name"))
+        return result_ok(req.id, {"updated": ok})
+    if req.action == "task.messages":
+        return result_ok(req.id, storage.load_messages(int(payload.get("id", 0))))
+    return result_err(req.id, f"未知管理动作：{req.action}")
+
+
+def _spawn_confirm_reader(bridge: ConfirmBridge) -> None:
+    """单次模式的 confirm_response 后台读者（独占 stdin 到请求结束）。"""
+
+    def reader() -> None:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("type") == "confirm_response":
+                bridge.push_response(str(obj.get("confirm_id", "")), bool(obj.get("allow")))
+
+    threading.Thread(target=reader, daemon=True).start()
+
+
+import threading  # noqa: E402  （供 _spawn_confirm_reader 使用）
+
+
+def run_once_stdio() -> int:
+    line = sys.stdin.readline()
+    if not line.strip():
+        print(event_error("req-0", "空的请求输入"), flush=True)
+        return 1
+    try:
+        req = decode_line(line)
+    except Exception as e:  # noqa: BLE001 - 协议错误要回传给 Rust 侧
+        print(event_error("req-0", f"请求解析失败：{e}"), flush=True)
+        return 1
+
+    bridge = ConfirmBridge(req.id)
+    if req.dangerous_tools:
+        _spawn_confirm_reader(bridge)
+
+    try:
+        agent, warnings = build_agent(req, bridge)
+    except Exception as e:  # noqa: BLE001
+        print(event_error(req.id, f"agent 装配失败：{e}"), flush=True)
+        return 1
+
+    try:
+        answer = run_streaming(agent, req, warnings)
+    except Exception as e:  # noqa: BLE001
+        print(event_error(req.id, f"执行失败：{e}"), flush=True)
+        return 1
+
+    from .protocol import event_done
+
+    print(event_done(req.id, str(answer)), flush=True)
+    return 0
+
+
+async def _serve_asyncio() -> int:
+    """常驻模式：单读循环分派请求与确认回传；chat 在执行线程跑。"""
+    from .storage import Storage
+
+    storage = Storage()
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader()
+    protocol = asyncio.StreamReaderProtocol(reader)
+    await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+
+    # 当前 chat 的确认桥；confirm_response 行投给它（无 chat 时忽略）
+    active_bridges: dict[str, ConfirmBridge] = {}
+
+    async def run_chat(req) -> None:
+        bridge = ConfirmBridge(req.id)
+        active_bridges[req.id] = bridge
+
+        def _next_response(timeout: float):
+            import queue as _q
+
+            try:
+                return bridge.responses.get(timeout=timeout)
+            except _q.Empty:
+                return None
+
+        bridge.next_response = _next_response  # type: ignore[method-assign]
+
+        def _build():
+            return build_agent(req, bridge, checkpointer=storage.checkpointer)
+
+        try:
+            agent, warnings = await loop.run_in_executor(None, _build)
+            answer = await loop.run_in_executor(None, run_streaming, agent, req, warnings)
+            from .protocol import event_done
+
+            print(event_done(req.id, str(answer)), flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(event_error(req.id, f"执行失败：{e}"), flush=True)
+        finally:
+            active_bridges.pop(req.id, None)
+
+    while True:
+        line = await reader.readline()
+        if not line:
+            break
+        try:
+            obj = json.loads(line.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            print(event_error("req-0", f"请求解析失败：{e}"), flush=True)
+            continue
+
+        # 确认回传：投给对应请求的桥
+        if obj.get("type") == "confirm_response":
+            bridge = active_bridges.get(str(obj.get("id", "")))
+            if bridge is not None:
+                bridge.push_response(str(obj.get("confirm_id", "")), bool(obj.get("allow")))
+            continue
+
+        try:
+            req = decode_line(line.decode("utf-8"))
+        except Exception as e:  # noqa: BLE001
+            print(event_error("req-0", f"请求解析失败：{e}"), flush=True)
+            continue
+
+        if req.action != "chat":
+            print(_handle_manage(req, storage), flush=True)
+            continue
+        asyncio.create_task(run_chat(req))
+
+    storage.close()
+    return 0
+
+
+def run_serve() -> int:
+    try:
+        return asyncio.run(_serve_asyncio())
+    except KeyboardInterrupt:
+        return 0
+
+
+def main() -> int:
+    if "--serve" in sys.argv[1:]:
+        return run_serve()
+    return run_once_stdio()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

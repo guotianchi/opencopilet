@@ -1,0 +1,67 @@
+# .spec-superflow.yaml — lightweight state machine
+# Progress and legacy approvals. Recover missing evidence; never infer approval from artifact existence.
+
+# === Core state ===
+state: closing
+workflow: full
+workflow_variant: planned
+completion_outcome: accepted-risk
+completion_reason: 自动化验证全部通过：cargo build --workspace 零警告、cargo test --workspace 33 项全绿（5 连跑复验）、CLI model/tool/mcp 冒烟通过；期间发现并修复 GUI 测试偶发失败缺陷（OPENCOPILET_NO_HARNESS 开关先于 ping 检查 + delete 测试缺 isolate 隔离）。遗留：1) GUI 手动验证清单（任务持久化/重启恢复/确认/流式/工作区隔离）需用户执行 env -u NODE_OPTIONS target/debug/mcpilot-gui 验证，沙箱无法合成点击；2) 代码未 git 提交（用户未授权提交），故以 accepted-risk 收尾而非 verified
+revision: 3
+
+# === Hashes (fast staleness detection) ===
+artifacts_hash: sha256:aea62bfd42aed4bb288201b102d2d0c779abaa6400fcdd161f9f36ac9775e550
+contract_hash: sha256:2892389409c40fc5e3e47d061f9584dedaa8c470b1023dd95f8da1c69bd378a8
+
+# === Execution progress ===
+execution_mode: inline
+execution_plan_hash: sha256:0e456c11ad41ab174a336f64ff7a05760de11fa83cb6b5ef92dd016f5892bb93
+execution_plan_revision: 3
+batches_completed: 0
+test_result: pass: cargo test --workspace
+spec_merged: false
+spec_publication_receipt: null
+
+# === Review anchor (recorded on the first entry into executing) ===
+review_base: null
+target_branch: null
+
+# === Metadata ===
+change_name: opencopilet-agent-harness
+last_transition: 2026-12-18T10:12:58.822Z
+last_transition_from: approved-for-build
+last_transition_to: executing
+
+# === Decision points ===
+dp_0_result: null
+dp_0_timestamp: null
+dp_0_decisions: null
+dp_0_confirmed: null
+dp_1_result: null
+dp_1_timestamp: null
+dp_1_decisions: null
+dp_1_confirmed: null
+dp_2_result: null
+dp_2_timestamp: null
+dp_2_decisions: null
+dp_2_confirmed: null
+dp_3_result: approved: 用户 grilling 四轮确认完整设计后明确指示「按照上面的方案，分期执行」；单波次 inline serial，final review，权威执行计划 revision 2
+dp_3_timestamp: 2026-12-18T09:50:27.844Z
+dp_3_decisions: null
+dp_3_confirmed: null
+dp_4_result: inline: plan revision 3; user-confirmed-revision; 非语义修正刷新 hash：补 specs/agent-harness/spec.md（状态机过桥必需的行为记录）与 execution-contract.md（合同守卫必需），任务与范围零变更，复用既有 DP-3 批准
+dp_4_timestamp: 2026-12-18T09:50:57.314Z
+dp_4_decisions: null
+dp_4_confirmed: null
+dp_5_result: null
+dp_5_timestamp: null
+dp_5_decisions: null
+dp_5_confirmed: null
+dp_6_result: null
+dp_6_timestamp: null
+dp_6_decisions: null
+dp_6_confirmed: null
+dp_7_result: null
+dp_7_timestamp: null
+dp_7_decisions: null
+dp_7_confirmed: null

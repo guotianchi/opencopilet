@@ -1,0 +1,150 @@
+"""任务存储：sessions.db（tasks 元数据表 + LangGraph SqliteSaver）。
+
+设计见 design.md §3：thread_id = task_id；task.messages 从 checkpointer
+线程状态读出映射为 {role, content}。WAL 模式。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+from langgraph.checkpoint.sqlite import SqliteSaver
+
+
+def default_db_path() -> str:
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    return os.path.join(home, ".config", "mcpilot", "sessions.db")
+
+
+class Storage:
+    """tasks 元数据 + checkpointer 的组合存储（线程安全：一把锁串行化）。"""
+
+    def __init__(self, path: Optional[str] = None) -> None:
+        self.path = path or default_db_path()
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS tasks ("
+            " id INTEGER PRIMARY KEY,"
+            " title TEXT NOT NULL,"
+            " created_at INTEGER NOT NULL,"
+            " model_name TEXT)"
+        )
+        self._conn.commit()
+        self._lock = threading.Lock()
+        self.checkpointer = SqliteSaver(self._conn)
+
+    # ---------- tasks 表 ----------
+
+    def next_task_id(self) -> int:
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM tasks").fetchone()
+            return int(row[0]) + 1
+
+    def create_task(self, title: str, model_name: Optional[str] = None) -> Dict[str, Any]:
+        task_id = self.next_task_id()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO tasks (id, title, created_at, model_name) VALUES (?, ?, ?, ?)",
+                (task_id, title, int(time.time()), model_name),
+            )
+        return {"id": task_id, "title": title, "created_at": int(time.time()), "model_name": model_name}
+
+    def list_tasks(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, title, created_at, model_name FROM tasks ORDER BY id ASC"
+            ).fetchall()
+        return [
+            {"id": r[0], "title": r[1], "created_at": r[2], "model_name": r[3]}
+            for r in rows
+        ]
+
+    def get_task(self, task_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, title, created_at, model_name FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return {"id": row[0], "title": row[1], "created_at": row[2], "model_name": row[3]}
+
+    def set_model(self, task_id: int, model_name: Optional[str]) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE tasks SET model_name = ? WHERE id = ?", (model_name, task_id)
+            )
+        return cur.rowcount > 0
+
+    def delete_task(self, task_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        return cur.rowcount > 0
+
+    # ---------- messages（经 checkpointer 线程状态） ----------
+
+    @staticmethod
+    def _thread_config(task_id: int) -> Dict[str, Any]:
+        return {"configurable": {"thread_id": str(task_id)}}
+
+    def load_messages(self, task_id: int) -> List[Dict[str, str]]:
+        """从 checkpointer 读线程状态，映射为 [{role, content}]。
+
+        get_tuple 的 channel_values 不含已恢复消息（通道反序列化需图谱定义），
+        用带 MessagesState 的临时图编译 checkpointer 后经 get_state 读取。
+        """
+        cfg = self._thread_config(task_id)
+        with self._lock:
+            if self.checkpointer.get_tuple(cfg) is None:
+                return []
+        from langgraph.graph import END, START, MessagesState, StateGraph
+
+        # MessagesState 的通道名与 deepagents 图一致（messages）；普通 dict 无通道
+        g = StateGraph(MessagesState)
+        g.add_node("reader", lambda s: {})
+        g.add_edge(START, "reader")
+        g.add_edge("reader", END)
+        with self._lock:
+            app = g.compile(checkpointer=self.checkpointer)
+            state = app.get_state(cfg)
+        messages = (state.values or {}).get("messages") or []
+        out: List[Dict[str, str]] = []
+        for m in messages:
+            cls = type(m).__name__
+            if cls == "HumanMessage":
+                out.append({"role": "user", "content": str(getattr(m, "content", ""))})
+            elif cls == "AIMessage":
+                content = getattr(m, "content", "")
+                if isinstance(content, list):  # 多模态块转文本
+                    content = "".join(
+                        b.get("text", "") for b in content if isinstance(b, dict)
+                    )
+                if str(content).strip():
+                    out.append({"role": "assistant", "content": str(content)})
+            # ToolMessage 等过程消息不回放
+        return out
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def row_to_dict(payload: Any) -> Any:
+    """管理动作负载的宽松 JSON 解析（字符串或已是 dict）。"""
+    if isinstance(payload, str):
+        try:
+            return json.loads(payload)
+        except json.JSONDecodeError:
+            return {}
+    return payload or {}

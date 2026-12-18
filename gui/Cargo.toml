@@ -1,0 +1,30 @@
+[package]
+name = "opencopilet-gui"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "opencopilet-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+mcpilot-common = { path = "../common" }
+mcpilot-agent = { path = "../agent" }
+mcpilot-mcp = { path = "../mcp" }
+mcpilot-cli = { path = "../cli" }
+gpui = "0.3"
+# font-kit feature 启用 macOS 文本渲染（缺它时文字静默不显示）；
+# runtime_shaders 在无完整 Xcode（缺 metal 编译器）的机器上运行时编译 shader。
+gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }
+# gpui 0.3 核心无输入组件，macOS 上普通打字走 IME 管线（不走 key_down），
+# 自制 on_key_down 输入框收不到字符；用成熟组件库。
+gpui-component = "1.0"
+serde.workspace = true
+serde_json.workspace = true
+# 设置窗口内直接编辑 config.toml（读盘 + 保存前校验）。
+toml.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+log = "0.4"

@@ -1,0 +1,67 @@
+# .spec-superflow.yaml — lightweight state machine
+# Progress and legacy approvals. Recover missing evidence; never infer approval from artifact existence.
+
+# === Core state ===
+state: closing
+workflow: full
+workflow_variant: planned
+completion_outcome: accepted-risk
+completion_reason: 实现与测试均完成（cargo test --workspace 30 通过），验证命令已实际跑过并记录 pass；未提交项包含本 change 之外的存量改动（archify 产物、旧 src 删除等，属仓库历史状态），用户未授权提交/合并，故按规则记录 accepted-risk 而非伪造 pass；物理提交留给用户决定
+revision: null
+
+# === Hashes (fast staleness detection) ===
+artifacts_hash: sha256:8fcbcc79ba0ef556255ac33d83fde12c3558587889db9dfe758cdc80746f32bd
+contract_hash: null
+
+# === Execution progress ===
+execution_mode: null
+execution_plan_hash: null
+execution_plan_revision: null
+batches_completed: 0
+test_result: pass: cargo test --workspace
+spec_merged: false
+spec_publication_receipt: null
+
+# === Review anchor (recorded on the first entry into executing) ===
+review_base: null
+target_branch: null
+
+# === Metadata ===
+change_name: mcpilot-chat-history-and-settings-move
+last_transition: 2026-12-18T00:40:05.105Z
+last_transition_from: specifying
+last_transition_to: bridging
+
+# === Decision points ===
+dp_0_result: null
+dp_0_timestamp: null
+dp_0_decisions: null
+dp_0_confirmed: null
+dp_1_result: null
+dp_1_timestamp: null
+dp_1_decisions: null
+dp_1_confirmed: null
+dp_2_result: null
+dp_2_timestamp: null
+dp_2_decisions: null
+dp_2_confirmed: null
+dp_3_result: approved: design/proposal/tasks/spec 校验通过，用户已批准执行（回复「执行」）；数据层与接入点见 design.md
+dp_3_timestamp: null
+dp_3_decisions: null
+dp_3_confirmed: null
+dp_4_result: null
+dp_4_timestamp: null
+dp_4_decisions: null
+dp_4_confirmed: null
+dp_5_result: null
+dp_5_timestamp: null
+dp_5_decisions: null
+dp_5_confirmed: null
+dp_6_result: null
+dp_6_timestamp: null
+dp_6_decisions: null
+dp_6_confirmed: null
+dp_7_result: null
+dp_7_timestamp: null
+dp_7_decisions: null
+dp_7_confirmed: null
