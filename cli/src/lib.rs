@@ -7,13 +7,13 @@ use clap::{Parser, Subcommand};
 
 /// 库对外的结果别名。
 pub type Result = anyhow::Result<()>;
-use mcpilot_common::config::{self, McpServerConfig, ModelConfig};
-use mcpilot_mcp::manager::McpManager;
+use opencopilet_common::config::{self, McpServerConfig, ModelConfig};
+use opencopilet_mcp::manager::McpManager;
 use std::io::{self, Write};
 use std::time::Duration;
 
 #[derive(Debug, Parser)]
-#[command(name = "opencopilet", version, about = "OpenCopilet — LLM + MCP command line tool")]
+#[command(name = "opencopilet", version, about = "OpenCopilet-Harness")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -78,8 +78,6 @@ async fn dispatch(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result 
             )
             .await
         }
-        Command::Config(args) => handle_config(args, out),
-        Command::Connect(args) => handle_connect(args, out, err).await,
     }
 }
 
@@ -108,35 +106,6 @@ enum Command {
         #[arg(long)]
         model: Option<String>,
     },
-    /// （兼容旧用法）config model/mcp/set/show 等价别名
-    #[command(hide = true)]
-    Config(ConfigArgs),
-    /// （兼容旧用法）connect <server> 引导连接
-    #[command(hide = true)]
-    Connect(ConnectArgs),
-}
-
-#[derive(Debug, clap::Args)]
-struct ConfigArgs {
-    #[command(subcommand)]
-    action: ConfigAction,
-}
-
-#[derive(Debug, Subcommand)]
-enum ConfigAction {
-    /// 设置首个模型的单项配置（兼容旧用法：model/base_url/api_key）
-    Set {
-        key: String,
-        value: String,
-    },
-    /// 显示当前配置（多模型 + MCP 服务）
-    Show,
-    /// 管理模型列表（= model 子命令）
-    #[command(subcommand)]
-    Model(ModelAction),
-    /// 管理 MCP 服务配置（= mcp 子命令）
-    #[command(subcommand)]
-    Mcp(McpAction),
 }
 
 /// 模型管理：add / remove / use / list。
@@ -187,12 +156,6 @@ enum McpAction {
     },
     /// 列出全部 MCP 服务
     List,
-}
-
-#[derive(Debug, clap::Args)]
-struct ConnectArgs {
-    /// 服务名（如 github）
-    server: String,
 }
 
 #[derive(Debug, clap::Args)]
@@ -262,15 +225,15 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
         "尚未配置 model，请先运行 opencopilet model add <name> --base-url <url> --api-key <key>"
     );
 
-    let model_spec = mcpilot_agent::harness::ModelSpec {
+    let model_spec = opencopilet_agent::harness::ModelSpec {
         name: model.name,
         base_url: model.base_url,
         api_key: model.api_key,
     };
-    let mcp_specs: Vec<mcpilot_agent::harness::McpServerSpec> = mcp_file
+    let mcp_specs: Vec<opencopilet_agent::harness::McpServerSpec> = mcp_file
         .mcp_servers
         .iter()
-        .map(|(name, entry)| mcpilot_agent::harness::McpServerSpec {
+        .map(|(name, entry)| opencopilet_agent::harness::McpServerSpec {
             name: name.clone(),
             url: entry.url.clone(),
             headers: entry.headers.clone(),
@@ -279,12 +242,12 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
     let dangerous = vec!["write_file".to_string(), "shell".to_string()];
     let workspace_root = std::env::current_dir().context("读取当前目录失败")?;
 
-    let mut sub = mcpilot_agent::harness::HarnessSubprocess::spawn()?;
-    let mut history: Vec<mcpilot_agent::harness::ChatMessage> = Vec::new();
+    let mut sub = opencopilet_agent::harness::HarnessSubprocess::spawn()?;
+    let mut history: Vec<opencopilet_agent::harness::ChatMessage> = Vec::new();
 
     match args.prompt {
         Some(prompt) => {
-            history.push(mcpilot_agent::harness::ChatMessage {
+            history.push(opencopilet_agent::harness::ChatMessage {
                 role: "user".into(),
                 content: prompt,
             });
@@ -323,7 +286,7 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
                     break;
                 }
 
-                history.push(mcpilot_agent::harness::ChatMessage {
+                history.push(opencopilet_agent::harness::ChatMessage {
                     role: "user".into(),
                     content: input.to_string(),
                 });
@@ -339,7 +302,7 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
                 );
                 match answer {
                     Ok(text) => {
-                        history.push(mcpilot_agent::harness::ChatMessage {
+                        history.push(opencopilet_agent::harness::ChatMessage {
                             role: "assistant".into(),
                             content: text,
                         });
@@ -357,16 +320,16 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
 /// token 逐段写 `out`；todos/工具/子 agent 打灰色过程行到 `err`；
 /// confirm_request 终端 y/N 回传；error 事件转 Err。
 fn harness_chat(
-    sub: &mut mcpilot_agent::harness::HarnessSubprocess,
-    model: &mcpilot_agent::harness::ModelSpec,
-    history: &[mcpilot_agent::harness::ChatMessage],
+    sub: &mut opencopilet_agent::harness::HarnessSubprocess,
+    model: &opencopilet_agent::harness::ModelSpec,
+    history: &[opencopilet_agent::harness::ChatMessage],
     workspace_root: &str,
-    mcp_servers: &[mcpilot_agent::harness::McpServerSpec],
+    mcp_servers: &[opencopilet_agent::harness::McpServerSpec],
     dangerous: &[String],
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> anyhow::Result<String> {
-    let req = mcpilot_agent::harness::ChatRequest::chat(
+    let req = opencopilet_agent::harness::ChatRequest::chat(
         format!("req-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()),
         model.clone(),
         history.to_vec(),
@@ -375,6 +338,7 @@ fn harness_chat(
         dangerous.to_vec(),
         Default::default(),
         None,
+        Vec::new(),
     );
     sub.send(&req)?;
     let timeout = Duration::from_secs(req.stop.timeout_sec);
@@ -479,40 +443,6 @@ fn confirm_prompt(summary: &str, out: &mut dyn Write) -> anyhow::Result<bool> {
     Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
-/// connect <server>：引导输入 URL/token，保存到 mcp.json 并试连列出工具。
-async fn handle_connect(args: ConnectArgs, out: &mut dyn Write, _err: &mut dyn Write) -> Result {
-    let mut mcp_file = config::load_mcp_servers().context("加载 MCP 配置失败")?;
-    let existing = mcp_file.mcp_servers.get(&args.server);
-    let default_url = existing
-        .map(|s| s.url.clone())
-        .unwrap_or_else(|| "https://api.githubcopilot.com/mcp/".to_string());
-    let url = prompt_with_default("MCP URL", &default_url);
-    let default_token = existing.map(|s| s.bearer_token()).unwrap_or_default();
-    let token = prompt_with_default("Bearer token（PAT）", &default_token);
-
-    let server_cfg = McpServerConfig {
-        url,
-        token: token.clone(),
-    };
-    let mut manager = McpManager::new();
-    manager
-        .connect(&args.server, &server_cfg)
-        .await
-        .context("连接 MCP 服务失败，配置未保存")?;
-    let tools = manager.list_tools(&args.server).await?;
-    writeln!(out, "连接成功，可用工具 {} 个：", tools.len())?;
-    for tool in tools {
-        writeln!(out, "  - {}", tool.name)?;
-    }
-
-    mcp_file
-        .mcp_servers
-        .insert(args.server.clone(), config::McpServerEntry::from_token(server_cfg.url, token));
-    config::save_mcp_servers(&mcp_file)?;
-    writeln!(out, "已保存服务 '{}' 到 mcp.json", args.server)?;
-    Ok(())
-}
-
 /// tool list / tool call：list 不带参数时汇总所有已配置服务 + 本地工具。
 async fn handle_tool(args: ToolArgs, out: &mut dyn Write) -> Result {
     let mcp_file = config::load_mcp_servers().context("加载 MCP 配置失败")?;
@@ -546,7 +476,7 @@ async fn handle_tool(args: ToolArgs, out: &mut dyn Write) -> Result {
                             tool.description.unwrap_or_default())?;
                     }
                 }
-                let local = mcpilot_agent::local_tools::default_local_tools();
+                let local = opencopilet_agent::local_tools::default_local_tools();
                 if !local.is_empty() {
                     writeln!(out, "[本地工具]")?;
                     for tool in &local {
@@ -579,77 +509,6 @@ fn get_server<'a>(
         .get(name)
         .map(|entry| entry.to_server_config())
         .with_context(|| format!("未配置 MCP 服务 '{name}'，请先运行 opencopilet mcp add {name}"))
-}
-
-/// 从 stdin 读一行，空输入返回默认值。
-fn prompt_with_default(label: &str, default: &str) -> String {
-    print!("{label} [{default}]: ");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    let _ = io::stdin().read_line(&mut line);
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        default.to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn handle_config(args: ConfigArgs, out: &mut dyn Write) -> Result {
-    match args.action {
-        ConfigAction::Set { key, value } => {
-            let mut cfg = config::load().context("加载配置失败")?;
-            // config set 作用于第一个模型（无则创建）。
-            if cfg.models.is_empty() {
-                cfg.models.push(ModelConfig {
-                    name: String::new(),
-                    base_url: String::new(),
-                    api_key: String::new(),
-                });
-            }
-            let model = &mut cfg.models[0];
-            match key.as_str() {
-                "model" => model.name = value,
-                "base_url" => model.base_url = value,
-                "api_key" => model.api_key = value,
-                other => anyhow::bail!("未知配置项 '{other}'，可选：model / base_url / api_key"),
-            }
-            config::save(&cfg)?;
-            writeln!(out, "已设置 {key}")?;
-        }
-        ConfigAction::Show => {
-            let cfg = config::load().context("加载配置失败")?;
-            if cfg.models.is_empty() {
-                writeln!(out, "尚未配置大模型")?;
-            }
-            for (index, m) in cfg.models.iter().enumerate() {
-                if index > 0 {
-                    writeln!(out)?;
-                }
-                // 第一个为默认生效模型，与 model use 的语义一致。
-                if index == 0 {
-                    writeln!(out, "model: {}（默认）", m.name)?;
-                } else {
-                    writeln!(out, "model: {}", m.name)?;
-                }
-                writeln!(out, "base_url: {}", m.base_url)?;
-                writeln!(out, "api_key: {}", mask(&m.api_key))?;
-            }
-            // MCP 服务来自 mcp.json。
-            let mcp_file = config::load_mcp_servers().context("加载 MCP 配置失败")?;
-            if mcp_file.mcp_servers.is_empty() {
-                writeln!(out)?;
-                writeln!(out, "尚未配置 MCP 服务")?;
-            }
-            for (name, server) in &mcp_file.mcp_servers {
-                writeln!(out, "server.{name}.url: {}", server.url)?;
-                writeln!(out, "server.{name}.token: {}", mask(&server.bearer_token()))?;
-            }
-        }
-        ConfigAction::Model(action) => handle_model(action, out)?,
-        ConfigAction::Mcp(action) => handle_mcp(action, out)?,
-    }
-    Ok(())
 }
 
 /// config model add/remove/use/list：多模型列表管理。
@@ -790,6 +649,7 @@ fn handle_mcp(action: McpAction, out: &mut dyn Write) -> Result {
 }
 
 /// 脱敏：空显示 <未设置>，否则保留前 2 后 2 位，中间用 **** 替代。
+#[cfg(test)]
 fn mask(secret: &str) -> String {
     if secret.is_empty() {
         return "<未设置>".to_string();
@@ -804,54 +664,6 @@ fn mask(secret: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn config_show_via_run_parses() {
-        // parse_from 的第一个元素是程序名；run() 需要自动补 argv[0]。
-        let result = run(["config", "show"]).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn run_with_output_captures_config_show() {
-        let mut out: Vec<u8> = Vec::new();
-        let mut err: Vec<u8> = Vec::new();
-        run_with_output(["config", "show"], &mut out, &mut err)
-            .await
-            .unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(
-            text.contains("model") || text.contains("尚未配置大模型"),
-            "输出应含配置信息，实际：{text}"
-        );
-        assert!(String::from_utf8(err).unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn run_with_output_captures_config_set() {
-        // 用隔离 HOME 避免污染真实配置。
-        let dir = std::env::temp_dir().join(format!("mcpilot-runwo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        // Rust 2024 中 set_var 是 unsafe（多线程下有未定义行为风险）；
-        // 测试进程单线程使用可接受。
-        unsafe { std::env::set_var("HOME", &dir) };
-
-        let mut out: Vec<u8> = Vec::new();
-        let mut err: Vec<u8> = Vec::new();
-        run_with_output(["config", "set", "model", "gui-model"], &mut out, &mut err)
-            .await
-            .unwrap();
-        assert!(String::from_utf8(out.clone()).unwrap().contains("已设置 model"));
-
-        out.clear();
-        run_with_output(["config", "show"], &mut out, &mut err)
-            .await
-            .unwrap();
-        assert!(String::from_utf8(out).unwrap().contains("gui-model"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[tokio::test]
     async fn invalid_command_returns_error_instead_of_exit() {

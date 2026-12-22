@@ -8,10 +8,10 @@
 use std::sync::mpsc::Sender;
 
 use anyhow::Context;
-use mcpilot_agent::harness::{
+use opencopilet_agent::harness::{
     ChatMessage, ChatRequest, HarnessService, ModelSpec, StopConditions,
 };
-use mcpilot_common::config;
+use opencopilet_common::config;
 
 use crate::app_state::ConfirmRequest;
 
@@ -23,6 +23,8 @@ pub type AnswerEvent = (u64, String, String);
 /// 发往界面的提问请求（从 UI 线程）。
 pub struct ChatRequest_ {
     pub text: String,
+    /// 用户点名挂载的 skill（斜杠命令解析；空=模型自主渐进加载）。
+    pub pinned_skills: Vec<String>,
 }
 
 /// 全局共享常驻服务：首个 Agent 会话启动，进程退出随 Drop 清理。
@@ -128,7 +130,9 @@ impl AgentSession {
         let handle = std::thread::spawn(move || {
             // 会话线程：循环发请求、消费事件流。
             while let Ok(req) = chat_rx.recv() {
-                if let Err(e) = run_turn(&answers, &confirms, &model_name, task_id, &req.text) {
+                if let Err(e) =
+                    run_turn(&answers, &confirms, &model_name, task_id, &req.text, &req.pinned_skills)
+                {
                     let _ = answers.send((task_id, "error".into(), format!("{e:#}")));
                 }
             }
@@ -140,8 +144,10 @@ impl AgentSession {
     }
 
     /// 提问（UI 线程调用）。
-    pub fn ask(&self, text: String) -> bool {
-        self.chat_tx.send(ChatRequest_ { text }).is_ok()
+    pub fn ask(&self, text: String, pinned_skills: Vec<String>) -> bool {
+        self.chat_tx
+            .send(ChatRequest_ { text, pinned_skills })
+            .is_ok()
     }
 }
 
@@ -158,9 +164,10 @@ fn run_turn(
     model_name: &Option<String>,
     task_id: u64,
     text: &str,
+    pinned_skills: &[String],
 ) -> anyhow::Result<()> {
     let model = resolve_model(model_name.as_deref()).map_err(anyhow::Error::msg)?;
-    let mcp_specs: Vec<mcpilot_agent::harness::McpServerSpec> = config::load_mcp_servers()
+    let mcp_specs: Vec<opencopilet_agent::harness::McpServerSpec> = config::load_mcp_servers()
         .map(|file| file.to_server_map())
         .unwrap_or_default()
         .iter()
@@ -169,7 +176,7 @@ fn run_turn(
             if !entry.token.is_empty() {
                 headers.insert("Authorization".to_string(), format!("Bearer {}", entry.token));
             }
-            mcpilot_agent::harness::McpServerSpec {
+            opencopilet_agent::harness::McpServerSpec {
                 name: name.clone(),
                 url: entry.url.clone(),
                 headers,
@@ -193,6 +200,7 @@ fn run_turn(
         dangerous,
         StopConditions::default(),
         Some(task_id),
+        pinned_skills.to_vec(),
     );
 
     // 整个轮次独占共享连接（事件流 + 确认回传都走它）。
@@ -270,6 +278,89 @@ fn run_turn(
             "subagent_done" => {
                 let summary = ev.summary.clone().unwrap_or_default();
                 let _ = answers.send((task_id, "info".into(), format!("↳ 子任务完成：{summary}")));
+            }
+            "router_decision" => {
+                let mode = ev.mode.clone().unwrap_or_default();
+                let reason = ev.summary.clone().unwrap_or_default();
+                let label = if mode == "plan" { "已判定复杂任务，进入规划" } else { "简单任务，直接执行" };
+                let line = if reason.is_empty() { label.to_string() } else { format!("{label}（{reason}）") };
+                let _ = answers.send((task_id, "info".into(), format!("☰ {line}")));
+            }
+            "plan_created" => {
+                let items: Vec<String> = ev
+                    .plan
+                    .as_ref()
+                    .and_then(|p| p.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| {
+                                let title = t.get("title")?.as_str()?;
+                                let deps = t
+                                    .get("depends_on")
+                                    .and_then(|d| d.as_array())
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|v| v.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    })
+                                    .unwrap_or_default();
+                                let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                Some(if deps.is_empty() {
+                                    format!("  {id} {title}")
+                                } else {
+                                    format!("  {id} {title}（依赖：{deps}）")
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    // planner 兜底（空 plan = 单任务直出），不打列表
+                } else {
+                    let _ = answers.send((task_id, "info".into(), format!("☰ 任务拆解：\n{}", items.join("\n"))));
+                }
+            }
+            "plan_progress" => {
+                let sub_id = ev.name.clone().unwrap_or_default();
+                let status = ev.status.clone().unwrap_or_default();
+                let summary = ev.result_summary.clone().unwrap_or_default();
+                let (mark, label) = match status.as_str() {
+                    "running" => ("⚙", "开始"),
+                    "done" => ("✓", "完成"),
+                    "failed" => ("✗", "失败"),
+                    _ => ("·", &status[..]),
+                };
+                let line = if summary.is_empty() {
+                    format!("{mark} 子任务 {sub_id} {label}")
+                } else {
+                    format!("{mark} 子任务 {sub_id} {label}：{summary}")
+                };
+                let _ = answers.send((task_id, "info".into(), line));
+            }
+            "review_result" => {
+                // review_result 的 ok 在 HarnessEvent.ok 字段（与 result 事件共用）
+                let passed = ev.ok.unwrap_or(false);
+                let gaps = ev
+                    .gaps
+                    .as_ref()
+                    .and_then(|g| g.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join("；")
+                    })
+                    .unwrap_or_default();
+                let rounds_left = ev.rounds_left.unwrap_or(0);
+                let line = if passed {
+                    "✓ 验收通过".to_string()
+                } else if rounds_left > 0 {
+                    format!("⚠ 验收未通过（{gaps}），将重新规划（剩余 {rounds_left} 次）")
+                } else {
+                    format!("⚠ 验收未通过（{gaps}），已达重规划上限，需人工确认")
+                };
+                let _ = answers.send((task_id, "info".into(), line));
             }
             "confirm_request" => {
                 let confirm_id = ev.confirm_id.clone().unwrap_or_default();

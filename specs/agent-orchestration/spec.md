@@ -1,0 +1,61 @@
+# agent-orchestration
+
+## Purpose
+
+The agent-orchestration capability documents the published behavior for users and maintainers.
+
+## Requirements
+
+### Requirement: 双模式路由与兜底
+
+Python harness SHALL 通过外层 LangGraph `StateGraph` 的 `router` 节点对每条请求做结构化模式判定（`react` | `plan`），并以 `router_decision` 事件上报；JSON 解析失败或异常 SHALL 兜底为 `react` 直接执行。
+
+#### Scenario: 简单任务直接执行
+
+- **WHEN** router 判定 `mode=react`
+- **THEN** 图走 `react_direct → deliver`，复用现有 deepagent 单任务执行并输出最终回答
+- **AND** 发出 `router_decision` 事件
+
+#### Scenario: router 结构化输出损坏
+
+- **WHEN** router 的 LLM 输出无法解析为合法 JSON
+- **THEN** 模式默认为 `react`，不中断请求
+
+### Requirement: 规划与隔离串行执行
+
+`planner` 节点 SHALL 将复杂任务拆解为 `[{id,title,description,depends_on}]` 并发射 `plan_created`；解析失败 SHALL 兜底为单任务直出。`executor` 节点 SHALL 串行执行子任务，每个子任务使用独立 deepagent（MemorySaver、隔离上下文）并发射 `plan_progress`。
+
+#### Scenario: 计划拆解与顺序执行
+
+- **WHEN** router 判定 `mode=plan` 且 planner 产出多个子任务
+- **THEN** 每个子任务按 plan 顺序执行，上下文仅含原始任务、plan 全文、当前子任务描述与前序结果摘要
+- **AND** 每个子任务的 running/done/failed 状态以 `plan_progress` 上报
+
+#### Scenario: planner 输出损坏
+
+- **WHEN** planner 无法产出合法子任务数组
+- **THEN** 退化为单任务直出，不经 executor/reviewer，填充 `final_answer`
+
+### Requirement: 验收、增量重规划与诚实交付
+
+`reviewer` 节点 SHALL 输出 `{"pass","gaps"}` 并发射 `review_result`（含 `rounds_left`）；未通过且重规划轮次小于 2 时 `replanner` SHALL 增量追加/修正子任务并保留已完成结果；达到 2 次上限后 `deliver` SHALL 诚实交付并附差距报告与人工确认提示。
+
+#### Scenario: 验收通过
+
+- **WHEN** reviewer 返回 `pass=true`
+- **THEN** 图走 `deliver`，组合子任务结果作为最终回答
+
+#### Scenario: 两轮重规划后仍未达成
+
+- **WHEN** 连续两轮 replan 后 reviewer 仍返回 `pass=false`
+- **THEN** `review_result.rounds_left=0` 且交付内容附「需人工确认」提示与 gaps 清单
+- **AND** 不再回 executor
+
+### Requirement: Rust 协议与 GUI Info 行呈现
+
+Rust `HarnessEvent` SHALL 解析 4 个编排事件并携带 `mode`/`plan`/`sub_id`/`status`/`result_summary`/`gaps`/`rounds_left` 字段；GUI SHALL 将其渲染为最小 Info 行。
+
+#### Scenario: 事件流端到端呈现
+
+- **WHEN** Python 发出 `router_decision`/`plan_created`/`plan_progress`/`review_result`
+- **THEN** Rust 解析成功并由 GUI 显示判定、拆解清单、子任务进度与验收结论（含剩余轮次与人工确认提示）

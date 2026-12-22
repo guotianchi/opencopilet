@@ -37,6 +37,7 @@ fn subprocess_roundtrip_error_event() {
         Vec::new(),
         Default::default(),
         None,
+        Vec::new(),
     );
     sub.send(&req).unwrap();
     let ev = sub.wait_done("t-err", Duration::from_secs(120)).unwrap();

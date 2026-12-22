@@ -8,29 +8,29 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from .confirm import ConfirmBridge, DangerousToolConfirmMiddleware
 from .events import (
     args_summary,
+    event_skill_loaded,
     event_subagent_done,
     event_subagent_start,
-    event_tool_call,
     event_tool_result,
     event_todos_update,
     event_token,
     status_of,
     summarize_content,
 )
-from .protocol import ChatRequest
+from .protocol import ChatRequest, McpServerSpec
 
 
-def _build_mcp_tools(servers: list):
+def _build_mcp_tools(servers: list[McpServerSpec]) -> tuple[list[Any], list[str]]:
     """经 langchain-mcp-adapters 直连 streamable-http 服务；失败的服务降级为提示。
 
     返回 (tools, warnings)；get_tools 是 async，用 asyncio.run 驱动。
     """
-    tools: list = []
+    tools: list[Any] = []
     if not servers:
         return tools, []
     try:
@@ -38,7 +38,7 @@ def _build_mcp_tools(servers: list):
     except ImportError as e:
         return [], [f"langchain-mcp-adapters 未安装：{e}"]
 
-    connections = {
+    connections: dict[str, Any] = {
         s.name: {"url": s.url, "transport": "streamable_http", "headers": s.headers}
         for s in servers
     }
@@ -54,7 +54,7 @@ def _build_mcp_tools(servers: list):
     return tools, []
 
 
-def build_agent(req: ChatRequest, bridge: Optional[ConfirmBridge] = None,
+def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
                 checkpointer: Any = None):
     """按请求装配 Deep Agent。返回 (agent, warnings)。
 
@@ -64,22 +64,28 @@ def build_agent(req: ChatRequest, bridge: Optional[ConfirmBridge] = None,
     from langchain_openai import ChatOpenAI
     from langchain.agents.middleware import TodoListMiddleware
     from deepagents import create_deep_agent
+    from deepagents.backends.local_shell import LocalShellBackend
+    from pydantic import SecretStr
 
-    warnings: List[str] = []
+    warnings: list[str] = []
     os.makedirs(req.workspace_root, exist_ok=True)
     os.chdir(req.workspace_root)
 
     llm = ChatOpenAI(
         model=req.model.name,
         base_url=req.model.base_url,
-        api_key=req.model.api_key,
+        api_key=SecretStr(req.model.api_key),
         streaming=True,
     )
 
     mcp_tools, mcp_warnings = _build_mcp_tools(req.mcp_servers)
     warnings.extend(mcp_warnings)
 
-    middleware = [
+    # skill 目录（固定 ~/.agents/skills/，与 Rust 侧 scan_skills 同源）。
+    # 存在才传给 create_deep_agent（挂 SkillsMiddleware，渐进式按需加载）。
+    skill_dirs = _skill_dirs(req.workspace_root)
+
+    middleware: list[Any] = [
         # todos 规划：deepagents 0.7 默认栈不含 write_todos，显式挂载
         TodoListMiddleware(),
     ]
@@ -90,38 +96,80 @@ def build_agent(req: ChatRequest, bridge: Optional[ConfirmBridge] = None,
             )
         )
 
+    # 执行后端：LocalShellBackend（支持 execute + 直接从真实磁盘读 skill 文件）。
+    # 注：这是无沙箱的本地 shell + 文件系统访问，仅适用于可信开发环境。
+    backend = LocalShellBackend(
+        root_dir=req.workspace_root,
+        virtual_mode=False,
+        inherit_env=True,
+        timeout=max(30, int(req.stop.timeout_sec)),
+    )
+
     agent = create_deep_agent(
         model=llm,
         tools=mcp_tools,
         system_prompt=(
             "你是 OpenCopilet 助手，可以调用 MCP 工具与文件系统工具完成任务。"
             "接到复杂任务先用 write_todos 拆解清单，逐项推进并保持清单更新。"
+            "运行 skill 中的脚本时：脚本位于该 skill 的 scripts/ 子目录，用 SKILL.md "
+            "path 字段指向的绝对路径拼出绝对脚本路径再 execute，不要用相对路径"
+            "（当前工作目录是任务工作区，不含 skill 脚本）。"
         ),
         middleware=middleware,
         checkpointer=checkpointer,
+        skills=skill_dirs,
+        backend=backend,
     )
     return agent, warnings
 
 
-def run_streaming(agent: Any, req: ChatRequest, warnings: List[str]) -> str:
+def _skill_dirs(workspace_root: str) -> list[str]:
+    """渐进式加载的 skill 源目录：固定 ~/.agents/skills/（与 Rust scan_skills 同源）。
+
+    create_deep_agent 的 skills 参数接受目录路径列表，SkillsMiddleware 扫描其
+    子目录中的 SKILL.md 并渐进式披露（先列清单、按需 read_file 加载）。
+    测试注入：workspace 下若存在 .agents/skills 则优先（避免污染真实 HOME）。
+    """
+    ws_candidate = os.path.join(workspace_root, ".agents", "skills")
+    if os.path.isdir(ws_candidate):
+        return [ws_candidate]
+    home = os.path.expanduser("~")
+    home_candidate = os.path.join(home, ".agents", "skills")
+    if os.path.isdir(home_candidate):
+        return [home_candidate]
+    return []
+
+
+def run_streaming(agent: Any, req: ChatRequest, warnings: list[str]) -> str:
     """流式执行：messages + updates 双模式派生协议事件，返回最终回答。"""
     messages = [{"role": m.role, "content": m.content} for m in req.messages]
-    config: Dict[str, Any] = {"recursion_limit": max(4, int(req.stop.max_rounds) * 2)}
+    config: dict[str, Any] = {"recursion_limit": max(4, int(req.stop.max_rounds) * 2)}
     if req.task_id is not None:
         # 持久会话：线程 = task_id，checkpointer 保存完整状态供 task.messages 回放
         config["configurable"] = {"thread_id": str(req.task_id)}
 
     final_answer = ""
-    tool_calls: Dict[str, Dict[str, Any]] = {}  # tool_call_id -> {name, args}
     subagent_seen = False
 
+    # 初始输入可携带 state 字段：pinned_skills 供 SkillsMiddleware 点名挂载。
+    # skill 清单本身由 LocalShellBackend 从真实磁盘直接扫描（见 build_agent），
+    # 无需再预填虚拟 files channel。
+    initial: dict[str, Any] = {"messages": messages}
+    if req.pinned_skills:
+        initial["pinned_skills"] = req.pinned_skills
+    # 强制重扫 skill：checkpointer 会把上一轮的 skills_metadata 存进 checkpoint，
+    # 若残留旧代码时代写入的空清单（[]），SkillsMiddleware 会视为「已加载」而跳过，
+    # 模型就永远看不到任何 skill。每轮置回 None 触发 before_agent 重新扫描磁盘。
+    if req.task_id is not None:
+        initial["skills_metadata"] = None
+
     for mode, chunk in agent.stream(
-        {"messages": messages},
+        initial,
         config=config,
         stream_mode=["messages", "updates"],
     ):
         if mode == "messages":
-            msg, meta = chunk
+            msg, _meta = chunk
             cls = type(msg).__name__
             # AIMessageChunk：增量文本
             if cls == "AIMessageChunk" or cls.endswith("AIMessageChunk"):
@@ -142,7 +190,7 @@ def run_streaming(agent: Any, req: ChatRequest, warnings: List[str]) -> str:
         # mode == "updates"：节点更新，用于 todos / 子 agent / 最终回答
         if not isinstance(chunk, dict):
             continue
-        for node_name, update in chunk.items():
+        for _node_name, update in chunk.items():
             if not isinstance(update, dict):
                 continue
             # write_todos 调用 → todos_update
@@ -157,6 +205,10 @@ def run_streaming(agent: Any, req: ChatRequest, warnings: List[str]) -> str:
                     subagent_seen = True
                 else:
                     event_subagent_done(req.id, saw_task)
+            # read_file 命中 SKILL.md → skill_loaded（渐进式加载的可见提示）
+            skill_read = _extract_skill_read(update)
+            if skill_read is not None:
+                event_skill_loaded(req.id, skill_read)
             # 最终回答：最后一个 AI 消息
             answer = _extract_final_answer(update)
             if answer:
@@ -168,7 +220,7 @@ def run_streaming(agent: Any, req: ChatRequest, warnings: List[str]) -> str:
     return final_answer
 
 
-def _extract_todos(update: Dict[str, Any]) -> Optional[List[Dict[str, str]]]:
+def _extract_todos(update: dict[str, Any]) -> list[dict[str, str]] | None:
     """从节点更新里找 write_todos 的入参清单。"""
     msgs = update.get("messages")
     if not isinstance(msgs, list):
@@ -185,7 +237,7 @@ def _extract_todos(update: Dict[str, Any]) -> Optional[List[Dict[str, str]]]:
     return None
 
 
-def _extract_subagent(update: Dict[str, Any]) -> Optional[str]:
+def _extract_subagent(update: dict[str, Any]) -> str | None:
     """从节点更新里找 task 工具调用描述（子 agent 委派）。"""
     msgs = update.get("messages")
     if not isinstance(msgs, list):
@@ -198,7 +250,28 @@ def _extract_subagent(update: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _extract_final_answer(update: Dict[str, Any]) -> str:
+def _extract_skill_read(update: dict[str, Any]) -> str | None:
+    """从节点更新里找 read_file 命中 SKILL.md 的调用（渐进式加载提示）。
+
+    返回 skill 名（父目录名）；未命中返回 None。
+    """
+    msgs = update.get("messages")
+    if not isinstance(msgs, list):
+        return None
+    for m in msgs:
+        for tc in getattr(m, "tool_calls", None) or []:
+            if tc.get("name") not in ("read_file", "read"):
+                continue
+            args = tc.get("args") or {}
+            path = str(args.get("path") or args.get("file_path") or "")
+            # 末段父目录 + 文件名 SKILL.md → 父目录名即 skill 名
+            parent = os.path.basename(os.path.dirname(path))
+            if os.path.basename(path).upper() == "SKILL.MD" and parent:
+                return parent
+    return None
+
+
+def _extract_final_answer(update: dict[str, Any]) -> str:
     """节点更新里最后一条 AI 消息的文本（无工具调用时视为回答）。"""
     msgs = update.get("messages")
     if not isinstance(msgs, list):

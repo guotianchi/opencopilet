@@ -1,7 +1,7 @@
 //! MCP 客户端封装：基于 rmcp 的远程 HTTP transport，按配置管理多个 server。
 
 use anyhow::{Context, Result};
-use mcpilot_common::config::McpServerConfig;
+use opencopilet_common::config::McpServerConfig;
 use rmcp::{
     ClientHandler, RoleClient,
     model::{CallToolRequestParams, ClientConfig, ProtocolVersion},

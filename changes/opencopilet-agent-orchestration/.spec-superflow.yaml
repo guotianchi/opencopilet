@@ -1,0 +1,67 @@
+# .spec-superflow.yaml — lightweight state machine
+# Progress and legacy approvals. Recover missing evidence; never infer approval from artifact existence.
+
+# === Core state ===
+state: executing
+workflow: full
+workflow_variant: planned
+completion_outcome: null
+completion_reason: null
+revision: 3
+
+# === Hashes (fast staleness detection) ===
+artifacts_hash: sha256:6948521b25b364d0db83bedd51eb75f231f8077f0f4ee68a908a1091a9a94e51
+contract_hash: sha256:f311879077e179b499c881c33a2f0769e05f86771a5121e65fc8c2fc4dd6558e
+
+# === Execution progress ===
+execution_mode: inline
+execution_plan_hash: sha256:d89a42eb5502bac22e49a80b679da4ead41dac547b47b745143f210957185b5a
+execution_plan_revision: 3
+batches_completed: 0
+test_result: null
+spec_merged: true
+spec_publication_receipt: eyJ2ZXJzaW9uIjoxLCJzb3VyY2VfaGFzaCI6InNoYTI1Njo2MDgxZjY4NGJhMTRjZTBiNGRlOGI4NDQwNDVmMTVlNjBmMzI2MTZhODgzZTJkOTM5YzA2MDcwOWJjMTc3NmFiIiwiYmFzZWxpbmVfYmVmb3JlX2hhc2giOiJzaGEyNTY6OTE4YmU5YjVjMTFjOTQ4MjMyNWMzMDE4ZTU1YzIzMGUxZmE2MWQ4NDY4OGMzOTg0MDE5NDA2MDlkMThlYTFhOSIsImJhc2VsaW5lX2FmdGVyX2hhc2giOiJzaGEyNTY6NTc1ZjRjNmZjNmNlZTZjZmMwNGJlZjVlNDQ4NjM0MDY1ZWUzM2Y1ZDgzMjEzMDY0NWQ2MmNmZWYxZjNkMmExYyIsImNhcGFiaWxpdGllcyI6WyJhZ2VudC1vcmNoZXN0cmF0aW9uIl19
+
+# === Review anchor (recorded on the first entry into executing) ===
+review_base: f0813c7b2363c376cec1458d61260f3a0d4c8d2b
+target_branch: null
+
+# === Metadata ===
+change_name: opencopilet-agent-orchestration
+last_transition: 2026-12-22T05:33:02.428Z
+last_transition_from: approved-for-build
+last_transition_to: executing
+
+# === Decision points ===
+dp_0_result: null
+dp_0_timestamp: null
+dp_0_decisions: null
+dp_0_confirmed: null
+dp_1_result: null
+dp_1_timestamp: null
+dp_1_decisions: null
+dp_1_confirmed: null
+dp_2_result: null
+dp_2_timestamp: null
+dp_2_decisions: null
+dp_2_confirmed: null
+dp_3_result: approved: /grill-me 15 项架构决策与执行计划已由用户确认
+dp_3_timestamp: null
+dp_3_decisions: null
+dp_3_confirmed: null
+dp_4_result: inline: plan revision 3; user-confirmed-revision; 补齐 execution-contract.md 后同步契约哈希与 DP-4 决策记录
+dp_4_timestamp: 2026-12-22T05:32:58.342Z
+dp_4_decisions: null
+dp_4_confirmed: null
+dp_5_result: null
+dp_5_timestamp: null
+dp_5_decisions: null
+dp_5_confirmed: null
+dp_6_result: null
+dp_6_timestamp: null
+dp_6_decisions: null
+dp_6_confirmed: null
+dp_7_result: null
+dp_7_timestamp: null
+dp_7_decisions: null
+dp_7_confirmed: null

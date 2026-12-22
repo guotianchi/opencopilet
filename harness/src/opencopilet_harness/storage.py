@@ -11,20 +11,21 @@ import os
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 
 def default_db_path() -> str:
     home = os.environ.get("HOME") or os.path.expanduser("~")
-    return os.path.join(home, ".config", "mcpilot", "sessions.db")
+    return os.path.join(home, ".config", "opencopilet", "sessions.db")
 
 
 class Storage:
     """tasks 元数据 + checkpointer 的组合存储（线程安全：一把锁串行化）。"""
 
-    def __init__(self, path: Optional[str] = None) -> None:
+    def __init__(self, path: str | None = None) -> None:
         self.path = path or default_db_path()
         parent = os.path.dirname(self.path)
         if parent:
@@ -49,7 +50,7 @@ class Storage:
             row = self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM tasks").fetchone()
             return int(row[0]) + 1
 
-    def create_task(self, title: str, model_name: Optional[str] = None) -> Dict[str, Any]:
+    def create_task(self, title: str, model_name: str | None = None) -> dict[str, Any]:
         task_id = self.next_task_id()
         with self._lock, self._conn:
             self._conn.execute(
@@ -58,7 +59,7 @@ class Storage:
             )
         return {"id": task_id, "title": title, "created_at": int(time.time()), "model_name": model_name}
 
-    def list_tasks(self) -> List[Dict[str, Any]]:
+    def list_tasks(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, title, created_at, model_name FROM tasks ORDER BY id ASC"
@@ -68,7 +69,7 @@ class Storage:
             for r in rows
         ]
 
-    def get_task(self, task_id: int) -> Optional[Dict[str, Any]]:
+    def get_task(self, task_id: int) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
                 "SELECT id, title, created_at, model_name FROM tasks WHERE id = ?", (task_id,)
@@ -77,10 +78,18 @@ class Storage:
             return None
         return {"id": row[0], "title": row[1], "created_at": row[2], "model_name": row[3]}
 
-    def set_model(self, task_id: int, model_name: Optional[str]) -> bool:
+    def set_model(self, task_id: int, model_name: str | None) -> bool:
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE tasks SET model_name = ? WHERE id = ?", (model_name, task_id)
+            )
+        return cur.rowcount > 0
+
+    def rename(self, task_id: int, title: str) -> bool:
+        """重命名任务标题（GUI 双击标题改名的持久化路径）。"""
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE tasks SET title = ? WHERE id = ?", (title, task_id)
             )
         return cur.rowcount > 0
 
@@ -92,10 +101,10 @@ class Storage:
     # ---------- messages（经 checkpointer 线程状态） ----------
 
     @staticmethod
-    def _thread_config(task_id: int) -> Dict[str, Any]:
+    def _thread_config(task_id: int) -> RunnableConfig:
         return {"configurable": {"thread_id": str(task_id)}}
 
-    def load_messages(self, task_id: int) -> List[Dict[str, str]]:
+    def load_messages(self, task_id: int) -> list[dict[str, str]]:
         """从 checkpointer 读线程状态，映射为 [{role, content}]。
 
         get_tuple 的 channel_values 不含已恢复消息（通道反序列化需图谱定义），
@@ -109,14 +118,14 @@ class Storage:
 
         # MessagesState 的通道名与 deepagents 图一致（messages）；普通 dict 无通道
         g = StateGraph(MessagesState)
-        g.add_node("reader", lambda s: {})
+        g.add_node("reader", lambda state: {})
         g.add_edge(START, "reader")
         g.add_edge("reader", END)
         with self._lock:
             app = g.compile(checkpointer=self.checkpointer)
             state = app.get_state(cfg)
         messages = (state.values or {}).get("messages") or []
-        out: List[Dict[str, str]] = []
+        out: list[dict[str, str]] = []
         for m in messages:
             cls = type(m).__name__
             if cls == "HumanMessage":

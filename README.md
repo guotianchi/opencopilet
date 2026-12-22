@@ -25,7 +25,7 @@
 
 - **CLI**：每个 `agent` 请求起一个 Python 子进程（接受冷启动），Rust 在内存里维护多轮历史。
 - **GUI**：共用一个 `--serve` 常驻服务（`agent/src/harness/service.rs` 管理）；任务列表与
-  对话历史经 IPC 读写 `~/.config/mcpilot/sessions.db`（tasks 表 + LangGraph
+  对话历史经 IPC 读写 `~/.config/opencopilet/sessions.db`（tasks 表 + LangGraph
   SqliteSaver，thread_id = task_id）。
 - **配置权威在 Rust**：模型三件套、MCP 服务、危险工具清单随每个请求传给 Python。
 - **HITL**：危险工具调用时 Python 发 `confirm_request` 挂起，Rust 弹终端 y/N（CLI）
@@ -80,7 +80,7 @@ task.create / task.list / task.delete / task.set_model / task.messages）、`mod
 
 ## 存储
 
-- 新存储：`~/.config/mcpilot/sessions.db`（Python 侧；tasks 元数据 + LangGraph
+- 新存储：`~/.config/opencopilet/sessions.db`（Python 侧；tasks 元数据 + LangGraph
   checkpoint，WAL）。删除任务即删全部对话状态。
-- 旧 `~/.config/mcpilot/history.db`（GUI rusqlite）已弃用且**不迁移**；升级后
+- 旧 `~/.config/opencopilet/history.db`（GUI rusqlite）已弃用且**不迁移**；升级后
   GUI 任务列表来自 sessions.db，旧对话记录保留在原文件中留档，可手动删除。

@@ -5,7 +5,7 @@
 
 ## Intent Lock
 
-Rust 收缩为 CLI/GUI/配置入口 + 桥接层；核心 Agent 替换为 Python Deep Agents（LangChain）的 ReAct+Harness。路线 B：集成 `deepagents` 包；CLI=每请求子进程，GUI=常驻 `--serve` 服务；IPC=stdio 行分隔 JSON 事件流；Rust 为配置权威；HITL=协议级 confirm_request/confirm_response；存储统一 Python 侧 `~/.config/mcpilot/sessions.db`（旧 history.db 不迁移，留档可删）。
+Rust 收缩为 CLI/GUI/配置入口 + 桥接层；核心 Agent 替换为 Python Deep Agents（LangChain）的 ReAct+Harness。路线 B：集成 `deepagents` 包；CLI=每请求子进程，GUI=常驻 `--serve` 服务；IPC=stdio 行分隔 JSON 事件流；Rust 为配置权威；HITL=协议级 confirm_request/confirm_response；存储统一 Python 侧 `~/.config/opencopilet/sessions.db`（旧 history.db 不迁移，留档可删）。
 
 ## Scope
 

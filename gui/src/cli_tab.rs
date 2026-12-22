@@ -61,7 +61,7 @@ pub fn cli_pane(
                                 div()
                                     .text_sm()
                                     .text_color(rgb(0x8888a0))
-                                    .child("在下方输入 mcpilot 命令，回车或点「执行」"),
+                                    .child("在下方输入 opencopilet 命令，回车或点「执行」"),
                             )
                             .child(div().text_xs().child("例如：config show · config set model gpt-4o-mini · tool list github")),
                     )

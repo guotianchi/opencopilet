@@ -2,5 +2,14 @@
   "rust-analyzer.runnables.extraArgs": [
     "--release"
   ],
-  "genie.editCode.defaultDiffViewMode": "side-by-side"
+  "genie.editCode.defaultDiffViewMode": "side-by-side",
+  "cSpell.words": [
+    "opencopilet",
+    "checkpointer",
+    "deepagents",
+    "langchain",
+    "streamable",
+    "langgraph",
+    "MPMC"
+  ]
 }

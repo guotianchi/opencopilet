@@ -6,7 +6,7 @@ state: closing
 workflow: full
 workflow_variant: planned
 completion_outcome: accepted-risk
-completion_reason: 自动化验证全部通过：cargo build --workspace 零警告、cargo test --workspace 33 项全绿（5 连跑复验）、CLI model/tool/mcp 冒烟通过；期间发现并修复 GUI 测试偶发失败缺陷（OPENCOPILET_NO_HARNESS 开关先于 ping 检查 + delete 测试缺 isolate 隔离）。遗留：1) GUI 手动验证清单（任务持久化/重启恢复/确认/流式/工作区隔离）需用户执行 env -u NODE_OPTIONS target/debug/mcpilot-gui 验证，沙箱无法合成点击；2) 代码未 git 提交（用户未授权提交），故以 accepted-risk 收尾而非 verified
+completion_reason: 自动化验证全部通过：cargo build --workspace 零警告、cargo test --workspace 33 项全绿（5 连跑复验）、CLI model/tool/mcp 冒烟通过；期间发现并修复 GUI 测试偶发失败缺陷（OPENCOPILET_NO_HARNESS 开关先于 ping 检查 + delete 测试缺 isolate 隔离）。遗留：1) GUI 手动验证清单（任务持久化/重启恢复/确认/流式/工作区隔离）需用户执行 env -u NODE_OPTIONS target/debug/opencopilet-gui 验证，沙箱无法合成点击；2) 代码未 git 提交（用户未授权提交），故以 accepted-risk 收尾而非 verified
 revision: 3
 
 # === Hashes (fast staleness detection) ===

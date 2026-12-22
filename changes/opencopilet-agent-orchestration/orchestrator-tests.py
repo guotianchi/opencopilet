@@ -1,0 +1,96 @@
+import sys, io, json
+sys.path.insert(0, "src")
+from unittest.mock import patch
+from opencopilet_harness import orchestrator as orch
+from opencopilet_harness import events as orch_events
+from opencopilet_harness.protocol import ChatRequest, ModelSpec, ChatMessage, StopConditions
+from langchain_core.messages import AIMessage
+
+def make_req(task="任务", task_id=1):
+    return ChatRequest(id="req-1", model=ModelSpec(name="m", base_url="http://x", api_key="k"),
+                       messages=[ChatMessage(role="user", content=task)],
+                       workspace_root="/tmp/ws-test", stop=StopConditions(max_rounds=5),
+                       task_id=task_id)
+
+captured_events = []
+def fake_emit(payload):
+    captured_events.append(payload)
+
+class FakeAgent:
+    def stream(self, initial, config=None, stream_mode=None):
+        yield ("updates", {"agent": {"messages": [AIMessage(content="子任务完成输出")]}})
+
+# ---------- 用例 1：router 坏 JSON → 兜底 react 直达交付 ----------
+captured_events.clear()
+with patch.object(orch_events, "emit", fake_emit), patch.object(orch, "_llm_json", side_effect=[{"mode": " garbage"}]), \
+     patch.object(orch, "build_agent", return_value=(FakeAgent(), [])):
+    req = make_req()
+    answer = orch.run_orchestration(req, bridge=None, checkpointer=None)
+assert answer == "子任务完成输出", answer
+kinds = [e["type"] for e in captured_events]
+assert "router_decision" in kinds and kinds.count("router_decision") == 1, kinds
+rd = [e for e in captured_events if e["type"]=="router_decision"][0]
+assert rd["mode"] == "react" and "兜底" in rd["reason"], rd
+print("PASS 用例1: router 坏输出兜底 react，直达交付")
+
+# ---------- 用例 2：plan 全流程 + 验收 pass ----------
+captured_events.clear()
+script = [
+    {"mode": "plan", "reason": "多步骤"},                                   # router
+    {"plan": [                                                            # planner
+        {"id":"s1","title":"查","description":"查资料","depends_on":[]},
+        {"id":"s2","title":"写","description":"写报告","depends_on":["s1"]},
+    ]},
+    {"pass": True, "gaps": []},                                            # reviewer
+]
+with patch.object(orch_events, "emit", fake_emit), patch.object(orch, "_llm_json", side_effect=script), \
+     patch.object(orch, "build_agent", return_value=(FakeAgent(), [])):
+    answer = orch.run_orchestration(make_req(), bridge=None, checkpointer=None)
+kinds = [e["type"] for e in captured_events]
+assert kinds == ["router_decision","plan_created","plan_progress","plan_progress","plan_progress","plan_progress","review_result"], kinds
+assert answer and "查" in answer and "写" in answer, answer
+rv = [e for e in captured_events if e["type"]=="review_result"][0]
+assert rv["ok"] is True and rv["rounds_left"] == 2, rv
+statuses = [e["status"] for e in captured_events if e["type"]=="plan_progress"]
+assert statuses == ["running","done","running","done"], statuses
+print("PASS 用例2: plan 串行执行→验收 pass→按子任务结果组装交付")
+
+# ---------- 用例 3：验收 fail→增量重规划→2 次到顶诚实交付 ----------
+captured_events.clear()
+script = [
+    {"mode": "plan", "reason": "复杂"},                                    # router
+    {"plan": [{"id":"s1","title":"做","description":"做东西","depends_on":[]}]},  # planner
+    {"pass": False, "gaps": ["缺图表"]},                                   # reviewer r1
+    {"plan": [{"id":"r1","title":"补图表","description":"把图表补上","depends_on":[]}]},  # replanner r1
+    {"pass": False, "gaps": ["图表仍不对"]},                               # reviewer r2
+    {"plan": [{"id":"r2","title":"再修","description":"再修","depends_on":[]}]},   # replanner r2 → 到顶
+]
+with patch.object(orch_events, "emit", fake_emit), patch.object(orch, "_llm_json", side_effect=script), \
+     patch.object(orch, "build_agent", return_value=(FakeAgent(), [])):
+    answer = orch.run_orchestration(make_req(), bridge=None, checkpointer=None)
+rvs = [e for e in captured_events if e["type"]=="review_result"]
+assert len(rvs) == 2, rvs
+assert rvs[0]["rounds_left"] == 1 and rvs[1]["rounds_left"] == 0, rvs
+assert rvs[1]["ok"] is False and "图表仍不对" in rvs[1]["gaps"]
+assert "需人工确认" in answer and "图表仍不对" in answer, answer
+# planner+replanner 共 2 份 plan_created
+pcs = [e for e in captured_events if e["type"]=="plan_created"]
+assert len(pcs) == 3 and pcs[1]["plan"][0]["id"] == "r1" and pcs[2]["plan"][0]["id"] == "r2", pcs
+print("PASS 用例3: fail→增量重规划(保留流程)→2 次到顶诚实交付差距报告")
+
+# ---------- 用例 4：planner 坏 JSON → 兜底单任务直出 ----------
+captured_events.clear()
+script = [
+    {"mode": "plan", "reason": "试试"},   # router → plan
+    None,                                  # planner 坏输出
+]
+with patch.object(orch_events, "emit", fake_emit), patch.object(orch, "_llm_json", side_effect=script), \
+     patch.object(orch, "build_agent", return_value=(FakeAgent(), [])):
+    answer = orch.run_orchestration(make_req(), bridge=None, checkpointer=None)
+kinds = [e["type"] for e in captured_events]
+assert "plan_created" in kinds, kinds
+pc = [e for e in captured_events if e["type"]=="plan_created"][0]
+assert pc["plan"] == [], pc
+assert answer == "子任务完成输出"
+print("PASS 用例4: planner 失败兜底单任务直出（react 等价）")
+print("ALL ORCHESTRATOR TESTS PASSED")

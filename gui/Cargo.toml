@@ -9,10 +9,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-mcpilot-common = { path = "../common" }
-mcpilot-agent = { path = "../agent" }
-mcpilot-mcp = { path = "../mcp" }
-mcpilot-cli = { path = "../cli" }
+opencopilet-common = { path = "../common" }
+opencopilet-agent = { path = "../agent" }
+opencopilet-mcp = { path = "../mcp" }
+opencopilet-cli = { path = "../cli" }
 gpui = "0.3"
 # font-kit feature 启用 macOS 文本渲染（缺它时文字静默不显示）；
 # runtime_shaders 在无完整 Xcode（缺 metal 编译器）的机器上运行时编译 shader。

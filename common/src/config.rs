@@ -129,12 +129,12 @@ impl McpServersFile {
     }
 }
 
-/// mcp.json 路径：`~/.config/mcpilot/mcp.json`。
+/// mcp.json 路径：`~/.config/opencopilet/mcp.json`。
 pub fn mcp_config_path() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("读取 HOME 环境变量失败")?;
     Ok(PathBuf::from(home)
         .join(".config")
-        .join("mcpilot")
+        .join("opencopilet")
         .join("mcp.json"))
 }
 
@@ -197,12 +197,12 @@ pub fn save_mcp_servers(file: &McpServersFile) -> Result<()> {
     save_mcp_servers_to(&mcp_config_path()?, file)
 }
 
-/// 返回配置文件路径：`~/.config/mcpilot/config.toml`。
+/// 返回配置文件路径：`~/.config/opencopilet/config.toml`。
 pub fn config_path() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("读取 HOME 环境变量失败")?;
     Ok(PathBuf::from(home)
         .join(".config")
-        .join("mcpilot")
+        .join("opencopilet")
         .join("config.toml"))
 }
 
@@ -298,7 +298,7 @@ mod tests {
     fn legacy_servers_migrate_into_mcp_json() {
         // 隔离 HOME。
         let dir = std::env::temp_dir().join(format!(
-            "mcpilot-migrate-{}-{}",
+            "opencopilet-migrate-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -384,12 +384,12 @@ api_key = "old-key"
 
     #[test]
     fn missing_file_yields_default() {
-        let path = std::env::temp_dir().join(format!("mcpilot-nonexistent-{}.toml", std::process::id()));
+        let path = std::env::temp_dir().join(format!("opencopilet-nonexistent-{}.toml", std::process::id()));
         let _ = fs::remove_file(&path);
         let config = load_from(&path).unwrap();
         assert!(config.models.is_empty());
         assert!(config.servers.is_empty());
-        let json_path = std::env::temp_dir().join(format!("mcpilot-nonexistent-{}.json", std::process::id()));
+        let json_path = std::env::temp_dir().join(format!("opencopilet-nonexistent-{}.json", std::process::id()));
         let _ = fs::remove_file(&json_path);
         let file = load_mcp_servers_from(&json_path).unwrap();
         assert!(file.mcp_servers.is_empty());
@@ -397,7 +397,7 @@ api_key = "old-key"
 
     #[test]
     fn save_then_load_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("mcpilot-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("opencopilet-test-{}", std::process::id()));
         let path = dir.join("config.toml");
         let _ = fs::remove_dir_all(&dir);
         save_to(&path, &sample_config()).unwrap();
@@ -423,7 +423,7 @@ api_key = "old-key"
     #[test]
     fn saved_file_has_0600_permissions() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("mcpilot-perm-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("opencopilet-perm-{}", std::process::id()));
         let path = dir.join("config.toml");
         let _ = fs::remove_dir_all(&dir);
         save_to(&path, &sample_config()).unwrap();

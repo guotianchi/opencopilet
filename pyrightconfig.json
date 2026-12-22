@@ -1,0 +1,8 @@
+{
+  "include": ["harness/src"],
+  "exclude": ["harness/.venv"],
+  "venvPath": "harness",
+  "venv": ".venv",
+  "pythonVersion": "3.13",
+  "typeCheckingMode": "standard"
+}

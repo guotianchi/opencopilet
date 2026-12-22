@@ -84,6 +84,18 @@ pub fn task_set_model(svc: &mut HarnessService, id: u64, model_name: Option<&str
     Ok(data.get("updated").and_then(|v| v.as_bool()).unwrap_or(false))
 }
 
+/// 重命名任务标题。
+pub fn task_rename(svc: &mut HarnessService, id: u64, title: &str) -> Result<bool> {
+    let req = ChatRequest::manage(
+        format!("tr-{}", now_millis()),
+        "task.rename",
+        Some(serde_json::json!({ "id": id, "title": title })),
+    );
+    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+    let data = data_of(&ev)?;
+    Ok(data.get("updated").and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
 /// 读取任务消息（checkpointer 回放）。
 pub fn task_messages(svc: &mut HarnessService, id: u64) -> Result<Vec<TaskMessage>> {
     let req = ChatRequest::manage(

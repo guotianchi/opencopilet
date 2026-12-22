@@ -88,7 +88,7 @@ Rust → Python 确认回传：`{"type":"confirm_response","id":"req-1","confirm
 
 ## 6. 删除清单与保留项
 
-- 删：`agent/src/loop_.rs`（Agent/Confirm/TerminalConfirm）、`llm/` crate（workspace 成员与 gui/cli 依赖行）、`gui/src/db.rs`、rusqlite、`mcpilot-llm` 依赖。
+- 删：`agent/src/loop_.rs`（Agent/Confirm/TerminalConfirm）、`llm/` crate（workspace 成员与 gui/cli 依赖行）、`gui/src/db.rs`、rusqlite、`opencopilet-llm` 依赖。
 - 留：`Tool` trait + `local_tools.rs` + `mcp_tools.rs` + `mcp/` crate（`opencopilet tool` 仍走 Rust 直连）；Rust 本地工具与 Python 内置工具短期重复（thin，文档标注）。
 - `llm` 暂留改删：grilling Q4 最终用户选 A（一并删除）。
 

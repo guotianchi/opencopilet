@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 
 # ---------- 请求模型 ----------
@@ -25,7 +25,7 @@ class ModelSpec:
 class McpServerSpec:
     name: str
     url: str
-    headers: Dict[str, str] = field(default_factory=dict)
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -45,17 +45,18 @@ class ChatMessage:
 class ChatRequest:
     id: str
     model: ModelSpec
-    messages: List[ChatMessage] = field(default_factory=list)
+    messages: list[ChatMessage] = field(default_factory=list)
     workspace_root: str = "."
-    mcp_servers: List[McpServerSpec] = field(default_factory=list)
-    dangerous_tools: List[str] = field(default_factory=list)
+    mcp_servers: list[McpServerSpec] = field(default_factory=list)
+    dangerous_tools: list[str] = field(default_factory=list)
     stop: StopConditions = field(default_factory=StopConditions)
-    task_id: Optional[int] = None
+    task_id: int | None = None
     action: str = "chat"
-    payload: Optional[Dict[str, Any]] = None
+    payload: dict[str, Any] | None = None
+    pinned_skills: list[str] = field(default_factory=list)
 
 
-def _parse_request(obj: Dict[str, Any]) -> ChatRequest:
+def _parse_request(obj: dict[str, Any]) -> ChatRequest:
     raw_model = obj.get("model") or {}
     model = ModelSpec(
         name=raw_model.get("name", ""),
@@ -87,6 +88,7 @@ def _parse_request(obj: Dict[str, Any]) -> ChatRequest:
         task_id=obj.get("task_id"),
         action=obj.get("action", "chat"),
         payload=obj.get("payload"),
+        pinned_skills=list(obj.get("pinned_skills", [])),
     )
 
 
@@ -101,7 +103,7 @@ def decode_line(line: str) -> ChatRequest:
 # ---------- 事件 ----------
 
 
-def encode_event(payload: Dict[str, Any]) -> str:
+def encode_event(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 

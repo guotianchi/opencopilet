@@ -3390,55 +3390,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mcpilot-agent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "mcpilot-common",
- "mcpilot-mcp",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "mcpilot-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "mcpilot-agent",
- "mcpilot-common",
- "mcpilot-mcp",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "mcpilot-common"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "mcpilot-mcp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "mcpilot-common",
- "reqwest",
- "rmcp",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4178,6 +4129,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "opencopilet-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "opencopilet-common",
+ "opencopilet-mcp",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "opencopilet-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "opencopilet-agent",
+ "opencopilet-common",
+ "opencopilet-mcp",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "opencopilet-common"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "opencopilet-gui"
 version = "0.1.0"
 dependencies = [
@@ -4186,14 +4173,27 @@ dependencies = [
  "gpui-component",
  "gpui_platform",
  "log",
- "mcpilot-agent",
- "mcpilot-cli",
- "mcpilot-common",
- "mcpilot-mcp",
+ "opencopilet-agent",
+ "opencopilet-cli",
+ "opencopilet-common",
+ "opencopilet-mcp",
  "serde",
  "serde_json",
  "tokio",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "opencopilet-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "opencopilet-common",
+ "reqwest",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

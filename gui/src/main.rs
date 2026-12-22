@@ -74,12 +74,18 @@ struct MainWindow {
     task_menu_open: Option<u64>,
     /// 当前展开模型选择器的任务 id（None = 全部关闭）。
     model_menu_open: Option<u64>,
+    /// 正在双击改名的任务 id（None = 无编辑态）。
+    renaming_task: Option<u64>,
+    /// 标题改名编辑框（进入编辑态时填入原标题，Enter 提交 / Esc 取消）。
+    rename_input: Entity<InputState>,
     /// Agent 消息流滚动句柄（新消息时滚到底）。
     agent_scroll: gpui::ScrollHandle,
     /// CLI 输出区滚动句柄（新输出时滚到底）。
     cli_scroll: gpui::ScrollHandle,
     /// 上次渲染的消息条数（增长时触发滚动）。
     agent_last_len: usize,
+    /// 上次渲染时最后一条消息的字符长度（流式追加时触发滚动）。
+    agent_last_tail_len: usize,
     /// 上次渲染的输出行数（增长时触发滚动）。
     cli_last_len: usize,
 }
@@ -110,15 +116,32 @@ impl MainWindow {
             }
         })
         .detach();
+        // 标题改名框：回车提交改名并退出编辑态。
+        let rename_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入新标题，回车确认")
+        });
+        cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.commit_rename(cx);
+                }
+            },
+        )
+        .detach();
         Self {
             state,
             agent_input,
             cli_input,
             task_menu_open: None,
             model_menu_open: None,
+            renaming_task: None,
+            rename_input,
             agent_scroll: gpui::ScrollHandle::new(),
             cli_scroll: gpui::ScrollHandle::new(),
             agent_last_len: 0,
+            agent_last_tail_len: 0,
             cli_last_len: 0,
         }
     }
@@ -143,11 +166,68 @@ impl MainWindow {
         self.state.update(cx, |s, _cx| s.cli_draft = value);
     }
 
+    /// 进入标题编辑态：记录任务 id 并把原标题填入编辑框。
+    fn start_rename(&mut self, id: u64, current: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming_task = Some(id);
+        self.rename_input.update(cx, |input, cx| {
+            input.set_value(InputContent::new(current.to_string()), window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// 提交改名：写回 AppState（内存 + 服务端）并退出编辑态。
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.renaming_task else { return };
+        let title = self.rename_input.read(cx).value().to_string();
+        self.state.update(cx, |s, _cx| s.rename_task(id, title));
+        self.renaming_task = None;
+        cx.notify();
+    }
+
+    /// 取消改名：丢弃编辑内容并退出编辑态。
+    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        if self.renaming_task.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// 回车发送 Agent 消息，并同步输入框与草稿。
+    ///
+    /// 支持斜杠命令：`/skill <指令>` 点名挂载指定 skill，剥离前缀后作为消息正文；
+    /// 未命中 skill 时入 Info 提示且不发起 agent 调用。
     fn submit_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_agent_draft(cx);
+        // 先解析当前输入，决定正文与点名 skill。
+        let raw = self.agent_input.read(cx).value().to_string();
+        let known = crate::settings_window::scan_skills();
+        let (body, pinned_skills) = match crate::settings_window::parse_slash_command(&raw, &known)
+        {
+            crate::settings_window::SlashCommand::Plain => (raw.clone(), Vec::new()),
+            crate::settings_window::SlashCommand::Skill { body, skill } => {
+                (body, vec![skill])
+            }
+            crate::settings_window::SlashCommand::NotFound { skill } => {
+                // 未命中：提示且不发送（草稿保持原文，不清空）。
+                let info = crate::app_state::ChatMessage::Info(format!("未找到 skill：{skill}"));
+                self.state.update(cx, |s, _cx| {
+                    if let Some(task) = s.tasks.iter_mut().find(|t| Some(t.id) == s.active_task) {
+                        task.messages.push(info);
+                    }
+                });
+                cx.notify();
+                return;
+            }
+        };
+        // 剥离后的正文写回草稿（命中 skill 时用户输入里已去掉 /skill 前缀）。
+        if body != raw {
+            self.state.update(cx, |s, _cx| {
+                if let Some(task) = s.tasks.iter_mut().find(|t| Some(t.id) == s.active_task) {
+                    task.draft = body.clone();
+                }
+            });
+        }
         let sent = self.state.update(cx, |s, _cx| {
-            s.send_draft();
+            s.send_draft(pinned_skills);
             true
         });
         let _ = sent;
@@ -220,7 +300,7 @@ impl Render for MainWindow {
                         div()
                             .text_xs()
                             .text_color(rgb(0x666680))
-                            .child("郭天池的Agent"),
+                            .child("大模型 + MCP 工具助手"),
                     )
                     .child(
                         div()
@@ -332,6 +412,52 @@ impl Render for MainWindow {
                                         let id = t.id;
         let selected = Some(t.id) == active_id;
         let menu_open = self.task_menu_open == Some(id);
+        let renaming = self.renaming_task == Some(id);
+        // 标题区：编辑态渲染输入框；普通态双击进入编辑、单击选中任务。
+        // 两个分支都用 div 包一层，保证类型一致（gpui div 分支类型随内容变化）。
+        let title_area = if renaming {
+            div()
+                .flex_1()
+                .min_w_0()
+                // Esc 取消编辑（拦截在容器层，输入框自身不处理 Esc）。
+                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.cancel_rename(cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.rename_input).text_sm()),
+                )
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .id(SharedString::from(format!("task-title-{id}")))
+                        .child(t.title.clone())
+                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                            // 双击进入改名编辑态；双击的第一次 up 也会冒泡到这里，
+                            // click_count>=2 的两次事件都直接进编辑，不影响选中。
+                            if ev.click_count() >= 2 {
+                                let title = this
+                                    .state
+                                    .read(cx)
+                                    .tasks
+                                    .iter()
+                                    .find(|t| t.id == id)
+                                    .map(|t| t.title.clone())
+                                    .unwrap_or_default();
+                                this.start_rename(id, &title, window, cx);
+                            }
+                        })),
+                )
+        };
         // 任务行：标题 + 右侧 ⋯ 按钮
         let row = div()
             .id(SharedString::from(format!("task-{id}")))
@@ -351,15 +477,21 @@ impl Render for MainWindow {
                 })
             })
             // 点其他行时顺带关闭已开的菜单
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
+            .on_click(cx.listener(move |this, ev, _window, cx| {
+                // 双击改名时不要把双击当成「选中并关菜单」以外的噪音：
+                // 选中无害，保持原逻辑；仅编辑态下的点击跳过（避免误关编辑）。
+                if this.renaming_task == Some(id) {
+                    return;
+                }
                 this.state
                     .update(cx, |s, _cx| s.select_task(id));
                 if this.task_menu_open.is_some() {
                     this.task_menu_open = None;
                 }
+                let _ = ev;
                 cx.notify();
             }))
-            .child(div().flex_1().child(t.title.clone()))
+            .child(title_area)
             .child(
                 div()
                     .id(SharedString::from(format!("task-menu-{id}")))
@@ -544,6 +676,7 @@ impl Render for MainWindow {
                                         self.model_menu_open,
                                         &self.agent_scroll,
                                         &mut self.agent_last_len,
+                                        &mut self.agent_last_tail_len,
                                         cx,
                                     )
                                 }
@@ -568,6 +701,7 @@ fn agent_pane(
     model_menu_open: Option<u64>,
     scroll: &gpui::ScrollHandle,
     last_len: &mut usize,
+    last_tail_len: &mut usize,
     cx: &mut Context<MainWindow>,
 ) -> gpui::AnyElement {
     let s = state.read(cx);
@@ -591,11 +725,44 @@ fn agent_pane(
     let messages: Vec<ChatMessage> = task.messages.clone();
     let confirm_summary = s.pending_confirm.as_ref().map(|c| c.summary.clone());
 
-    // 消息增长（新回答/新提示）时把消息流滚到最底部。
-    if messages.len() > *last_len {
+    // 斜杠命令补全候选：输入以 / 开头时，列出前缀匹配的 skill（名 + 描述）。
+    let input_val = agent_input_handle.read(cx).value().to_string();
+    let skill_choices: Vec<(String, String)> = if input_val.trim_start().starts_with('/') {
+        let raw = input_val.trim_start();
+        let cand: &str = raw
+            .get(1..)
+            .map(|r| r.split_whitespace().next().unwrap_or(""))
+            .unwrap_or("");
+        crate::settings_window::scan_skills()
+            .into_iter()
+            .filter(|sk| cand.is_empty() || sk.name.starts_with(cand))
+            .map(|sk| {
+                (
+                    sk.name.clone(),
+                    sk.description.unwrap_or_default(),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let palette = skill_palette(&skill_choices, agent_input_handle);
+
+    // 消息条数增长（新回答/新提示）或最后一条内容变长（流式 token 追加）
+    // 时，把消息流滚到最底部。流式输出不增加条数，只看最后一条长度。
+    let tail_len = messages
+        .last()
+        .map(|m| match m {
+            ChatMessage::User(t) | ChatMessage::Assistant(t) | ChatMessage::Info(t) => {
+                t.chars().count()
+            }
+        })
+        .unwrap_or(0);
+    if messages.len() > *last_len || tail_len > *last_tail_len {
         scroll.scroll_to_bottom();
     }
     *last_len = messages.len();
+    *last_tail_len = tail_len;
 
     div()
         .flex()
@@ -683,38 +850,62 @@ fn agent_pane(
                             ),
                     )
                 })
-                .children(messages.iter().map(|m| match m {
+                .children(messages.iter().enumerate().map(|(idx, m)| match m {
                     ChatMessage::User(text) => div()
                         .flex()
                         .justify_end()
                         .child(
                             div()
-                                .max_w(px(560.))
                                 .rounded_lg()
                                 .px_3()
                                 .py_2()
                                 .bg(rgb(0x3b5bdb))
                                 .text_sm()
-                                .child(text.clone()),
+                                .overflow_hidden()
+                                // TextView 支持选择复制；id 须稳定唯一。
+                                .child(
+                                    gpui_component::text::TextView::markdown(
+                                        SharedString::from(format!("msg-u-{idx}")),
+                                        text.clone(),
+                                    )
+                                    .selectable(true),
+                                ),
                         ),
                     ChatMessage::Assistant(text) => div()
-                        .max_w(px(560.))
                         .rounded_lg()
                         .px_3()
                         .py_2()
                         .bg(rgb(0x2c2c44))
                         .text_sm()
-                        .child(text.clone()),
+                        .text_color(rgb(0xe0e0f0))
+                        // 回复区占满消息流行宽（顶到窗口最右），
+                        // 长段落仅在窗口边缘换行，不在中途限宽。
+                        .child(
+                            gpui_component::text::TextView::markdown(
+                                SharedString::from(format!("msg-a-{idx}")),
+                                text.clone(),
+                            )
+                            .selectable(true),
+                        ),
                     ChatMessage::Info(text) => div()
                         .text_xs()
                         .text_color(rgb(0x8888a0))
-                        .child(text.clone()),
+                        .overflow_hidden()
+                        .child(
+                            gpui_component::text::TextView::markdown(
+                                SharedString::from(format!("msg-i-{idx}")),
+                                text.clone(),
+                            )
+                            .selectable(true),
+                        ),
                 })),
         )
         // 实时活动日志（Agent 运行中显示，类似编码助手的操作日志面板）
         .when(task.running, |this| {
             this.child(activity_panel(&task.activity, task.running_since))
         })
+        // 斜杠命令补全候选（输入以 / 开头时显示匹配的 skill）
+        .child(palette)
         // 输入行（flex-shrink-0：窗口缩到多小输入区都不被遮盖）
         .child(
             div()
@@ -742,9 +933,8 @@ fn agent_pane(
                         .text_sm()
                         .text_color(rgb(0xffffff))
                         .child("发送 ⏎")
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.state.update(cx, |s, _cx| s.send_draft());
-                            cx.notify();
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.submit_agent(window, cx);
                         })),
                 ),
         )
@@ -761,7 +951,7 @@ fn model_picker(
     let current = current_model.clone().unwrap_or_else(|| "默认".to_string());
     let menu_open = menu_open == Some(task_id);
     // 每次渲染读取磁盘配置，拿可选模型名（成本低：几百字节 TOML）。
-    let model_names: Vec<String> = mcpilot_common::config::load()
+    let model_names: Vec<String> = opencopilet_common::config::load()
         .map(|cfg| cfg.models.iter().map(|m| m.name.clone()).collect())
         .unwrap_or_default();
 
@@ -858,6 +1048,56 @@ fn agent_input(input: &Entity<InputState>) -> gpui::AnyElement {
         .flex_1()
         .min_w_0()
         .child(Input::new(input))
+        .into_any_element()
+}
+
+/// 斜杠命令补全候选：显示匹配的 skill，点击把 `/skill ` 填入输入框。
+///
+/// `choices` 为空时返回空元素（无视觉影响）。
+fn skill_palette(
+    choices: &[(String, String)],
+    agent_input_handle: &Entity<InputState>,
+) -> gpui::AnyElement {
+    if choices.is_empty() {
+        return div().into_any_element();
+    }
+    let handle = agent_input_handle.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .mx_3()
+        .mb_1()
+        .p_1()
+        .rounded_md()
+        .bg(rgb(0x24243a))
+        .border_1()
+        .border_color(rgb(0x3a3a55))
+        .shadow_lg()
+        .children(choices.iter().map(move |(name, desc)| {
+            let name = name.clone();
+            let desc = desc.clone();
+            let handle = handle.clone();
+            div()
+                .id(SharedString::from(format!("skill-{name}")))
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_sm()
+                .text_color(rgb(0xe0e0f0))
+                .hover(|h| h.bg(rgb(0x3a3a55)))
+                .child(format!("/{name} {desc}"))
+                .on_click(move |_ev, window, cx| {
+                    let handle = handle.clone();
+                    handle.update(cx, |input, cx| {
+                        input.set_value(
+                            InputContent::new(format!("/{name} ")),
+                            window,
+                            cx,
+                        );
+                    });
+                })
+        }))
         .into_any_element()
 }
 

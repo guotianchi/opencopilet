@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 
-def emit(payload: Dict[str, Any]) -> None:
+def emit(payload: dict[str, Any]) -> None:
     """输出一行事件并立即刷新（Rust 侧按行读取）。"""
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
@@ -22,7 +22,7 @@ def event_token(req_id: str, text: str) -> None:
     emit({"type": "token", "id": req_id, "text": text})
 
 
-def event_tool_call(req_id: str, name: str, args: Dict[str, Any]) -> None:
+def event_tool_call(req_id: str, name: str, args: dict[str, Any]) -> None:
     emit({"type": "tool_call", "id": req_id, "name": name, "args": args})
 
 
@@ -30,7 +30,7 @@ def event_tool_result(req_id: str, name: str, ok: bool, result: str) -> None:
     emit({"type": "tool_result", "id": req_id, "name": name, "ok": ok, "result": result})
 
 
-def event_todos_update(req_id: str, todos: List[Dict[str, str]]) -> None:
+def event_todos_update(req_id: str, todos: list[dict[str, str]]) -> None:
     emit({"type": "todos_update", "id": req_id, "todos": todos})
 
 
@@ -40,6 +40,46 @@ def event_subagent_start(req_id: str, task: str) -> None:
 
 def event_subagent_done(req_id: str, summary: str) -> None:
     emit({"type": "subagent_done", "id": req_id, "summary": summary})
+
+
+def event_skill_loaded(req_id: str, name: str) -> None:
+    emit({"type": "skill_loaded", "id": req_id, "name": name})
+
+
+def event_router_decision(req_id: str, mode: str, reason: str) -> None:
+    """router 判定结果：mode = react | plan。"""
+    emit({"type": "router_decision", "id": req_id, "mode": mode, "reason": reason})
+
+
+def event_plan_created(req_id: str, mode: str, plan: List[Dict[str, Any]]) -> None:
+    """plan 创建：plan = [{id,title,description,depends_on}]。"""
+    emit({"type": "plan_created", "id": req_id, "mode": mode, "plan": plan})
+
+
+def event_plan_progress(
+    req_id: str, sub_id: str, status: str, result_summary: str
+) -> None:
+    """子任务状态推进：status = running | done | failed。"""
+    emit({
+        "type": "plan_progress",
+        "id": req_id,
+        "sub_id": sub_id,
+        "status": status,
+        "result_summary": result_summary,
+    })
+
+
+def event_review_result(
+    req_id: str, ok: bool, gaps: List[str], rounds_left: int
+) -> None:
+    """验收结论：ok=是否通过；gaps=未达成项；rounds_left=剩余重规划次数。"""
+    emit({
+        "type": "review_result",
+        "id": req_id,
+        "ok": ok,
+        "gaps": gaps,
+        "rounds_left": rounds_left,
+    })
 
 
 def event_confirm_request(req_id: str, confirm_id: str, summary: str) -> None:
@@ -61,7 +101,7 @@ def summarize_content(content: Any, limit: int = 300) -> str:
     return text
 
 
-def args_summary(args: Dict[str, Any], limit: int = 160) -> str:
+def args_summary(args: dict[str, Any], limit: int = 160) -> str:
     """工具参数的简短摘要（用于过程行）。"""
     try:
         text = json.dumps(args, ensure_ascii=False)
@@ -77,7 +117,7 @@ def status_of(message: Any) -> bool:
     return getattr(message, "status", None) != "error"
 
 
-def unknown_event_hook(req_id: str) -> Optional[str]:
+def unknown_event_hook(req_id: str) -> str | None:
     """占位：尚未识别的事件类型返回 None（保持扩展点）。"""
     _ = req_id
     return None

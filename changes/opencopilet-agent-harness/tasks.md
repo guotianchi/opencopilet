@@ -23,11 +23,11 @@
 - [x] 3.2 service.rs：常驻服务管理器（拉起/健康检查 ping/崩溃重启/退出清理）；storage_client.rs：任务 CRUD IPC 客户端。
 - [x] 3.3 agent_session.rs 重写：GUI 对话走常驻服务；token 追加当前消息；过程事件 → ChatMessage::Info；confirm_request → 现有确认条；每任务 workspace_root=~/OpenCopilet/workspace/task-<id>。
 - [x] 3.4 app_state.rs/main.rs 切换：任务列表/新建/删除/模型选择改走 storage_client；删除 db.rs、restore_history 改 IPC；降级路径（服务不可用→空态+横幅+重试）。
-- [ ] 3.5 GUI 手动验证清单（任务持久化、重启恢复、确认、流式、工作区隔离——沙箱无法合成点击，需用户手动跑 `env -u NODE_OPTIONS target/debug/mcpilot-gui`）。
+- [ ] 3.5 GUI 手动验证清单（任务持久化、重启恢复、确认、流式、工作区隔离——沙箱无法合成点击，需用户手动跑 `env -u NODE_OPTIONS target/debug/opencopilet-gui`）。
 
 ## 期 4：清理与收尾
 
-- [x] 4.1 删除 loop_.rs（Agent/Confirm/TerminalConfirm）、llm/ crate 与 mcpilot-llm 依赖；cli/gui 引用清理。
+- [x] 4.1 删除 loop_.rs（Agent/Confirm/TerminalConfirm）、llm/ crate 与 opencopilet-llm 依赖；cli/gui 引用清理。
 - [x] 4.2 自动引导：检测 harness/.venv 缺失 → uv sync --frozen（CLI 日志 / GUI Info 消息）；uv 缺失 → 清晰报错+安装指引。
 - [x] 4.3 文档：README 更新（架构图、Python 依赖、分发注意）、协议字段说明；旧 history.db 留档说明。
-- [x] 4.4 全量验证：cargo build --workspace 零警告 + cargo test --workspace 全绿（34 项，含 harness 集成与 service 集成测试）+ CLI model/tool/mcp 冒烟通过（2026-12-18 自动化部分完成）；GUI 手动清单待用户执行 `env -u NODE_OPTIONS target/debug/mcpilot-gui` 验证后勾选。
+- [x] 4.4 全量验证：cargo build --workspace 零警告 + cargo test --workspace 全绿（34 项，含 harness 集成与 service 集成测试）+ CLI model/tool/mcp 冒烟通过（2026-12-18 自动化部分完成）；GUI 手动清单待用户执行 `env -u NODE_OPTIONS target/debug/opencopilet-gui` 验证后勾选。

@@ -14,7 +14,7 @@ fn harness_ready() -> bool {
 /// 隔离 HOME：serve 的 sessions.db 写到临时目录。
 fn isolate_home(test_name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "mcpilot-harness-svc-{test_name}-{}-{}",
+        "opencopilet-harness-svc-{test_name}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -22,7 +22,7 @@ fn isolate_home(test_name: &str) -> std::path::PathBuf {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    // 子进程读 HOME 环境变量定位 ~/.config/mcpilot/sessions.db。
+    // 子进程读 HOME 环境变量定位 ~/.config/opencopilet/sessions.db。
     // Command 继承当前进程 env，这里直接改本进程 HOME（测试进程单线程内安全，
     // 且 harness 测试不再读真实 HOME 配置）。
     unsafe {

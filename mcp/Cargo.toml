@@ -1,11 +1,11 @@
 [package]
-name = "mcpilot-mcp"
+name = "opencopilet-mcp"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 anyhow.workspace = true
-mcpilot-common = { path = "../common" }
+opencopilet-common = { path = "../common" }
 rmcp.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["default-tls", "system-proxy"] }
 serde.workspace = true

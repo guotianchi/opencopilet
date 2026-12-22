@@ -2,7 +2,7 @@
 
 use std::sync::mpsc::Receiver;
 
-use mcpilot_agent::harness::storage_client::{self, TaskMessage};
+use opencopilet_agent::harness::storage_client::{self, TaskMessage};
 
 /// 页签类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +260,22 @@ impl AppState {
         }
     }
 
+    /// 重命名任务标题（双击标题编辑后提交）；同步到服务存储。
+    pub fn rename_task(&mut self, id: u64, title: String) {
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+            task.title = title.clone();
+        }
+        let result =
+            crate::agent_session::with_service(|svc| storage_client::task_rename(svc, id, &title));
+        if let Err(e) = result {
+            eprintln!("[harness] 保存任务标题失败：{e:#}");
+        }
+    }
+
     pub fn select_task(&mut self, id: u64) {
         self.active_task = Some(id);
     }
@@ -327,7 +343,7 @@ impl AppState {
                 }
             };
             let result = runtime.block_on(async {
-                mcpilot_cli::run_with_output(args, &mut out_buf, &mut err_buf).await
+                opencopilet_cli::run_with_output(args, &mut out_buf, &mut err_buf).await
             });
             let mut text = String::from_utf8_lossy(&out_buf).to_string();
             let err_text = String::from_utf8_lossy(&err_buf);
@@ -362,7 +378,11 @@ impl AppState {
     ///
     /// 任务首次提问时启动会话线程；配置缺失时入 Info 消息提示。
     /// 用户消息的持久化由 Python 侧 checkpointer 在 chat 时落库（thread_id=task_id）。
-    pub fn send_draft(&mut self) {
+    ///
+    /// 发送一条草稿消息：写回任务消息流并投递给 Agent 会话。
+    ///
+    /// `pinned_skills`：斜杠命令解析出的点名 skill；空 Vec 表示普通消息。
+    pub fn send_draft(&mut self, pinned_skills: Vec<String>) {
         let Some(id) = self.active_task else { return };
         let text = {
             let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else { return };
@@ -414,7 +434,7 @@ impl AppState {
         }
 
         if let Some(agent) = self.task_agents.get(&id) {
-            if !agent.session.ask(text) {
+            if !agent.session.ask(text, pinned_skills) {
                 self.task_agents.remove(&id);
                 let info = ChatMessage::Info("会话已断开".to_string());
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
@@ -590,7 +610,7 @@ pub(crate) mod tests {
         let mut s = AppState::new();
         s.new_task();
         s.tasks[0].draft = "你好".into();
-        s.send_draft();
+        s.send_draft(Vec::new());
         assert_eq!(s.tasks[0].draft, "");
         assert!(matches!(s.tasks[0].messages[0], ChatMessage::User(ref t) if t == "你好"));
         let _ = std::fs::remove_dir_all(&home);
@@ -603,7 +623,7 @@ pub(crate) mod tests {
         let mut s = AppState::new();
         s.new_task();
         s.tasks[0].draft = "   ".into();
-        s.send_draft();
+        s.send_draft(Vec::new());
         assert!(s.tasks[0].messages.is_empty());
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -615,11 +635,11 @@ pub(crate) mod tests {
 
         let mut s = AppState::new();
         s.new_task();
-        s.cli_draft = "config set model gui-test".into();
+        s.cli_draft = "model list".into();
         s.run_cli_draft();
         assert_eq!(s.cli_draft, "");
         // 命令回显立即出现
-        assert_eq!(s.cli_outputs[&1][0], "opencopilet> config set model gui-test");
+        assert_eq!(s.cli_outputs[&1][0], "opencopilet> model list");
 
         // 等待后台线程回传结果（最多 10s）
         let mut got = false;
@@ -632,7 +652,8 @@ pub(crate) mod tests {
         }
         assert!(got, "应在超时前收到后台执行结果");
         let out = s.cli_outputs[&1].join("\n");
-        assert!(out.contains("已设置 model"), "输出应含执行结果，实际：{out}");
+        // 隔离 HOME 下 model list 稳定输出"尚未配置大模型"。
+        assert!(out.contains("尚未配置大模型"), "输出应含执行结果，实际：{out}");
 
         let _ = std::fs::remove_dir_all(&home);
     }

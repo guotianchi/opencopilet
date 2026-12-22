@@ -29,7 +29,7 @@ Python harness SHALL 用 Deep Agents（deepagents + LangGraph）执行 ReAct 循
 
 ### Requirement: GUI 常驻服务与 Python 存储
 
-GUI SHALL 经常驻 `--serve` 进程（单读循环分派请求与 confirm_response）访问 harness；任务元数据与对话历史 SHALL 统一存于 Python 侧 `~/.config/mcpilot/sessions.db`（tasks 表 + LangGraph SqliteSaver，thread_id=task_id）；旧 history.db 不迁移，留档可删。
+GUI SHALL 经常驻 `--serve` 进程（单读循环分派请求与 confirm_response）访问 harness；任务元数据与对话历史 SHALL 统一存于 Python 侧 `~/.config/opencopilet/sessions.db`（tasks 表 + LangGraph SqliteSaver，thread_id=task_id）；旧 history.db 不迁移，留档可删。
 
 #### Scenario: 任务持久化与恢复
 

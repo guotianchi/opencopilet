@@ -11,7 +11,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any
 
 from langchain.agents.middleware.types import AgentMiddleware
 
@@ -34,7 +34,7 @@ class ConfirmBridge:
     def push_response(self, confirm_id: str, allow: bool) -> None:
         self.responses.put((confirm_id, allow))
 
-    def next_response(self, timeout: float) -> Optional[tuple[str, bool]]:
+    def next_response(self, timeout: float) -> tuple[str, bool] | None:
         try:
             return self.responses.get(timeout=timeout)
         except queue.Empty:
@@ -44,14 +44,16 @@ class ConfirmBridge:
 class DangerousToolConfirmMiddleware(AgentMiddleware):
     """`name in dangerous_tools` 的工具调用先确认再执行；拒绝返回错误 ToolMessage。"""
 
-    name = "dangerous_tool_confirm"
+    @property
+    def name(self) -> str:
+        return "dangerous_tool_confirm"
 
     def __init__(self, bridge: ConfirmBridge, dangerous: frozenset[str], timeout_sec: float) -> None:
         self._bridge = bridge
         self._dangerous = dangerous
         self._timeout = timeout_sec
 
-    def _ask(self, name: str, args: Dict[str, Any]) -> bool:
+    def _ask(self, name: str, args: dict[str, Any]) -> bool:
         with self._bridge._lock:
             self._bridge._counter += 1
             confirm_id = f"c{self._bridge._counter}"

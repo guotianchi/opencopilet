@@ -12,7 +12,7 @@
 4. **配置**：Rust 是唯一配置权威；每请求传模型三件套、MCP 服务列表、危险工具清单、停止条件。Python 直连 MCP（langchain-mcp-adapters）。
 5. **HITL**：协议级 confirm_request/confirm_response；危险判定沿用现状（write_file/shell 危险），CLI 终端 y/N、GUI 复用确认条。
 6. **文件系统**：本地磁盘后端；CLI 工作区 = cwd，GUI 每任务 `~/OpenCopilet/workspace/task-<id>`。
-7. **存储统一 Python**：`~/.config/mcpilot/sessions.db` = tasks 元数据表 + LangGraph SqliteSaver（thread_id=任务 id，WAL）；`gui/src/db.rs`、rusqlite、`llm/` crate、旧 `loop_.rs` 删除。CLI 完全不落库；旧 history.db 不迁移、原地留档。
+7. **存储统一 Python**：`~/.config/opencopilet/sessions.db` = tasks 元数据表 + LangGraph SqliteSaver（thread_id=任务 id，WAL）；`gui/src/db.rs`、rusqlite、`llm/` crate、旧 `loop_.rs` 删除。CLI 完全不落库；旧 history.db 不迁移、原地留档。
 8. **停止条件默认**：ReAct 轮数 50 / 超时 15min / 子 agent 深度 1 / 无 token 预算。
 9. **环境**：`harness/`（pyproject.toml + uv.lock + uv sync）；首次使用 Rust 检测缺失自动 `uv sync --frozen`；uv 缺失报清晰错误。
 10. **降级**：Python 不可用时 GUI 空态运行 + 错误横幅 + 重试。
@@ -22,7 +22,7 @@
 
 - 新增：`harness/`（Python 包）、`agent/src/harness/`（Rust 桥接）。
 - 修改：`cli/src/lib.rs`（agent 命令接 harness）、`gui/src/agent_session.rs`、`gui/src/app_state.rs`、`gui/src/main.rs`、根 Cargo.toml。
-- 删除：`agent/src/loop_.rs`（Agent/Confirm/TerminalConfirm）、`llm/` crate、`gui/src/db.rs`、rusqlite 与 mcpilot-llm 依赖。
+- 删除：`agent/src/loop_.rs`（Agent/Confirm/TerminalConfirm）、`llm/` crate、`gui/src/db.rs`、rusqlite 与 opencopilet-llm 依赖。
 - 保留：`Tool` trait + `local_tools.rs` + `mcp_tools.rs` + `mcp/` crate（`tool` 命令仍用）；Rust 侧本地工具与 Python 内置工具短期并存（文档标注）。
 - 不做：token 预算、子 agent 深度 >1、会话跨端恢复（GUI↔CLI 共用线程）、旧 history.db 迁移。
 

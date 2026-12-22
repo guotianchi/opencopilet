@@ -12,8 +12,8 @@ import asyncio
 import json
 import sys
 
-from .agent_factory import build_agent, run_streaming
 from .confirm import ConfirmBridge
+from .orchestrator import run_orchestration
 from .protocol import decode_line, event_error, result_err, result_ok
 
 
@@ -35,6 +35,9 @@ def _handle_manage(req, storage) -> str:
         return result_ok(req.id, {"deleted": ok})
     if req.action == "task.set_model":
         ok = storage.set_model(int(payload.get("id", 0)), payload.get("model_name"))
+        return result_ok(req.id, {"updated": ok})
+    if req.action == "task.rename":
+        ok = storage.rename(int(payload.get("id", 0)), str(payload.get("title", "")))
         return result_ok(req.id, {"updated": ok})
     if req.action == "task.messages":
         return result_ok(req.id, storage.load_messages(int(payload.get("id", 0))))
@@ -78,13 +81,9 @@ def run_once_stdio() -> int:
         _spawn_confirm_reader(bridge)
 
     try:
-        agent, warnings = build_agent(req, bridge)
-    except Exception as e:  # noqa: BLE001
-        print(event_error(req.id, f"agent 装配失败：{e}"), flush=True)
-        return 1
-
-    try:
-        answer = run_streaming(agent, req, warnings)
+        # 双模式编排：router 判定 plan/react；plan 走拆解-执行-验收-重规划循环。
+        # 子任务与 react 直连均复用 build_agent+run_streaming。
+        answer = run_orchestration(req, bridge, checkpointer=None)
     except Exception as e:  # noqa: BLE001
         print(event_error(req.id, f"执行失败：{e}"), flush=True)
         return 1
@@ -122,12 +121,12 @@ async def _serve_asyncio() -> int:
 
         bridge.next_response = _next_response  # type: ignore[method-assign]
 
-        def _build():
-            return build_agent(req, bridge, checkpointer=storage.checkpointer)
-
         try:
-            agent, warnings = await loop.run_in_executor(None, _build)
-            answer = await loop.run_in_executor(None, run_streaming, agent, req, warnings)
+            # 双模式编排：router 判定 plan/react，plan 走拆解-执行-验收循环。
+            # 内层子任务复用 build_agent+run_streaming；主图状态落 checkpointer。
+            answer = await loop.run_in_executor(
+                None, run_orchestration, req, bridge, storage.checkpointer
+            )
             from .protocol import event_done
 
             print(event_done(req.id, str(answer)), flush=True)

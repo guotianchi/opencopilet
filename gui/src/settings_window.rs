@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 
-use mcpilot_common::config;
+use opencopilet_common::config;
 
 /// 设置窗口页签。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +25,47 @@ pub enum SettingsPage {
 pub struct SkillInfo {
     pub name: String,
     pub description: Option<String>,
+}
+
+/// 斜杠命令解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashCommand {
+    /// 非斜杠命令：普通消息。
+    Plain,
+    /// 点名 skill：`body` 为剥离 `/skill ` 前缀后的指令，`skill` 为命中的 skill 名。
+    Skill { body: String, skill: String },
+    /// 以 `/` 开头但未命中任何已知 skill：保留候选名供提示。
+    NotFound { skill: String },
+}
+
+/// 解析斜杠命令：`/skill <指令>`。
+///
+/// 仅当整个输入以 `/` 开头才进入命令解析；否则视为普通消息。
+/// skill 名取 `/` 后到首个空格/结尾的 token，与 `known` 列表精确匹配。
+/// 命中 → Skill（body=剩余指令）；未命中 → NotFound。
+pub fn parse_slash_command(input: &str, known: &[SkillInfo]) -> SlashCommand {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return SlashCommand::Plain;
+    }
+    // / 后的候选名：到首个空白字符为止。
+    let rest = &trimmed[1..];
+    let cand_end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+    let cand = &rest[..cand_end];
+    if cand.is_empty() {
+        return SlashCommand::Plain;
+    }
+    if let Some(_skill) = known.iter().find(|s| s.name == cand) {
+        let body = rest[cand_end..].trim().to_string();
+        SlashCommand::Skill {
+            body,
+            skill: cand.to_string(),
+        }
+    } else {
+        SlashCommand::NotFound {
+            skill: cand.to_string(),
+        }
+    }
 }
 
 /// mcp.json 不存在时的初始模板（合法 JSON，可直接保存）。
@@ -121,7 +162,7 @@ impl SettingsWindow {
                 cx,
             ))),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("mcpilot 设置".into()),
+                title: Some("opencopilet 设置".into()),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
@@ -868,7 +909,7 @@ mod tests {
         let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 隔离 HOME，构造两个技能目录 + 一个散落文件（应被忽略）。
         let dir = std::env::temp_dir().join(format!(
-            "mcpilot-skills-{}-{}",
+            "opencopilet-skills-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -908,7 +949,7 @@ mod tests {
         let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // HOME 指向不存在的位置：返回空列表而不报错。
         let dir = std::env::temp_dir().join(format!(
-            "mcpilot-skills-none-{}-{}",
+            "opencopilet-skills-none-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -918,5 +959,47 @@ mod tests {
         unsafe { std::env::set_var("HOME", &dir) };
         assert!(scan_skills().is_empty());
         unsafe { std::env::remove_var("HOME") };
+    }
+
+    #[test]
+    fn parse_slash_command_hit_plain_notfound() {
+        let known = vec![
+            SkillInfo {
+                name: "weather".into(),
+                description: None,
+            },
+            SkillInfo {
+                name: "research".into(),
+                description: None,
+            },
+        ];
+        // 非斜杠 → 普通消息。
+        assert_eq!(
+            parse_slash_command("帮我查天气", &known),
+            SlashCommand::Plain
+        );
+        // 命中：body=剩余指令，skill=命中的名。
+        assert_eq!(
+            parse_slash_command("/weather 北京今天天气", &known),
+            SlashCommand::Skill {
+                body: "北京今天天气".into(),
+                skill: "weather".into(),
+            }
+        );
+        // 无指令：body 为空。
+        assert_eq!(
+            parse_slash_command("/research", &known),
+            SlashCommand::Skill {
+                body: "".into(),
+                skill: "research".into(),
+            }
+        );
+        // 未命中：保留候选名。
+        assert_eq!(
+            parse_slash_command("/nope 随便", &known),
+            SlashCommand::NotFound {
+                skill: "nope".into(),
+            }
+        );
     }
 }
