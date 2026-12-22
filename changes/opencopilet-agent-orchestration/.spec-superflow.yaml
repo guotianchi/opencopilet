@@ -2,10 +2,10 @@
 # Progress and legacy approvals. Recover missing evidence; never infer approval from artifact existence.
 
 # === Core state ===
-state: executing
+state: closing
 workflow: full
 workflow_variant: planned
-completion_outcome: null
+completion_outcome: verified
 completion_reason: null
 revision: 3
 
@@ -18,7 +18,7 @@ execution_mode: inline
 execution_plan_hash: sha256:d89a42eb5502bac22e49a80b679da4ead41dac547b47b745143f210957185b5a
 execution_plan_revision: 3
 batches_completed: 0
-test_result: null
+test_result: pass: cargo test --workspace
 spec_merged: true
 spec_publication_receipt: eyJ2ZXJzaW9uIjoxLCJzb3VyY2VfaGFzaCI6InNoYTI1Njo2MDgxZjY4NGJhMTRjZTBiNGRlOGI4NDQwNDVmMTVlNjBmMzI2MTZhODgzZTJkOTM5YzA2MDcwOWJjMTc3NmFiIiwiYmFzZWxpbmVfYmVmb3JlX2hhc2giOiJzaGEyNTY6OTE4YmU5YjVjMTFjOTQ4MjMyNWMzMDE4ZTU1YzIzMGUxZmE2MWQ4NDY4OGMzOTg0MDE5NDA2MDlkMThlYTFhOSIsImJhc2VsaW5lX2FmdGVyX2hhc2giOiJzaGEyNTY6NTc1ZjRjNmZjNmNlZTZjZmMwNGJlZjVlNDQ4NjM0MDY1ZWUzM2Y1ZDgzMjEzMDY0NWQ2MmNmZWYxZjNkMmExYyIsImNhcGFiaWxpdGllcyI6WyJhZ2VudC1vcmNoZXN0cmF0aW9uIl19
 
@@ -28,7 +28,7 @@ target_branch: null
 
 # === Metadata ===
 change_name: opencopilet-agent-orchestration
-last_transition: 2026-12-22T05:33:02.428Z
+last_transition: 2026-12-22T05:33:43.746Z
 last_transition_from: approved-for-build
 last_transition_to: executing
 
