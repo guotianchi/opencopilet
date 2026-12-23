@@ -2,11 +2,11 @@
 # Progress and legacy approvals. Recover missing evidence; never infer approval from artifact existence.
 
 # === Core state ===
-state: executing
+state: closing
 workflow: full
 workflow_variant: planned
-completion_outcome: null
-completion_reason: null
+completion_outcome: accepted-risk
+completion_reason: final review blocked by R4 guard: HEAD only on protected branch main; accept-risk per user decision
 revision: null
 
 # === Hashes (fast staleness detection) ===
@@ -23,12 +23,12 @@ spec_merged: false
 spec_publication_receipt: null
 
 # === Review anchor (recorded on the first entry into executing) ===
-review_base: null
+review_base: 06f33cecf5fd0dd0b9ccf434f1ea1790eb6fb124
 target_branch: null
 
 # === Metadata ===
 change_name: opencopilet-agent-long-term-memory
-last_transition: 2026-12-23T02:10:00.710Z
+last_transition: 2026-12-23T02:34:52.807Z
 last_transition_from: null
 last_transition_to: null
 
