@@ -13,7 +13,7 @@ use gpui::{
     Animation, AnimationExt, App, Bounds, Context, Entity, SharedString, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, rgb, size,
 };
-use gpui_component::input::{Input, InputContent, InputEvent, InputState};
+use gpui_component::input::{Input, InputContent, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Theme, ThemeMode};
 use gpui_platform::application;
 
@@ -43,8 +43,9 @@ fn main() {
             // 输入框状态（gpui-component）：macOS 打字走 IME 管线，
             // 自制 on_key_down 收不到字符，必须用带 input-handler 的组件。
             let agent_input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("输入自然语言，回车发送…")
+                TextareaState::new(window, cx)
+                    .submit_on_enter(true)
+                    .placeholder("输入自然语言，Shift+回车换行，回车发送…")
             });
             let cli_input = cx.new(|cx| InputState::new(window, cx).placeholder("opencopilet>"));
             let view = cx.new(|cx| MainWindow::new(state, agent_input, cli_input, window, cx));
@@ -66,8 +67,8 @@ fn flush_edits(this: &mut MainWindow, cx: &mut Context<MainWindow>) {
 /// 根组件：左栏 + 主区。
 struct MainWindow {
     state: Entity<AppState>,
-    /// Agent 对话输入框（gpui-component 状态，窗口生命周期内持久）。
-    agent_input: Entity<InputState>,
+    /// Agent 对话输入框（gpui-component 多行状态，窗口生命周期内持久）。
+    agent_input: Entity<TextareaState>,
     /// CLI 命令输入框。
     cli_input: Entity<InputState>,
     /// 当前展开行菜单的任务 id（None = 全部关闭）。
@@ -93,7 +94,7 @@ struct MainWindow {
 impl MainWindow {
     fn new(
         state: Entity<AppState>,
-        agent_input: Entity<InputState>,
+        agent_input: Entity<TextareaState>,
         cli_input: Entity<InputState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -697,7 +698,7 @@ impl Render for MainWindow {
 /// Agent 对话页签：消息流 + 确认条 + 输入框。
 fn agent_pane(
     state: Entity<AppState>,
-    agent_input_handle: &Entity<InputState>,
+    agent_input_handle: &Entity<TextareaState>,
     model_menu_open: Option<u64>,
     scroll: &gpui::ScrollHandle,
     last_len: &mut usize,
@@ -722,6 +723,9 @@ fn agent_pane(
             .child(div().text_sm().child("点击左侧「+ 新建任务」开始一个新会话"))
             .into_any_element();
     };
+    // task.id 是 Copy 值：供停止按钮 listener 捕获，避免借用 task/cx。
+    let task_id = task.id;
+    let model_name = task.model_name.clone();
     let messages: Vec<ChatMessage> = task.messages.clone();
     let confirm_summary = s.pending_confirm.as_ref().map(|c| c.summary.clone());
 
@@ -921,17 +925,20 @@ fn agent_pane(
             div()
                 .flex()
                 .flex_shrink_0()
+                .items_end()
                 .p_3()
                 .gap_2()
                 .border_t_1()
                 .border_color(rgb(0x2a2a3a))
                 .child(agent_input(agent_input_handle))
                 .child(model_picker(
-                    task.model_name.clone(),
-                    task.id,
+                    model_name,
+                    task_id,
                     model_menu_open,
                     cx,
                 ))
+                // 停止按钮：始终显示；非运行中点击无副作用（stop_agent 置空标志）。
+                .child(stop_button(task_id, cx))
                 .child(
                     div()
                         .id("send")
@@ -1053,11 +1060,31 @@ fn model_picker(
 }
 
 /// Agent 输入框：gpui-component Input，Change 写回草稿，回车触发发送。
-fn agent_input(input: &Entity<InputState>) -> gpui::AnyElement {
+fn agent_input(input: &Entity<TextareaState>) -> gpui::AnyElement {
     div()
         .flex_1()
         .min_w_0()
-        .child(Input::new(input))
+        // 5 倍输入框高度：多行编辑区，Enter 发送、Shift+Enter 换行。
+        .child(Textarea::new(input).h(px(133.)))
+        .into_any_element()
+}
+
+/// 停止按钮：停止当前正在运行的 Agent 本轮（尽力中断）。
+fn stop_button(task_id: u64, cx: &mut Context<MainWindow>) -> gpui::AnyElement {
+    div()
+        .id("stop")
+        .rounded_md()
+        .px_3()
+        .py_2()
+        .bg(rgb(0xc92a2a))
+        .hover(|s| s.bg(rgb(0xe8590c)))
+        .text_sm()
+        .text_color(rgb(0xffffff))
+        .child("■ 停止")
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            this.state.update(cx, |s, _cx| s.stop_agent(task_id));
+            cx.notify();
+        }))
         .into_any_element()
 }
 
@@ -1066,7 +1093,7 @@ fn agent_input(input: &Entity<InputState>) -> gpui::AnyElement {
 /// `choices` 为空时返回空元素（无视觉影响）。
 fn skill_palette(
     choices: &[(String, String)],
-    agent_input_handle: &Entity<InputState>,
+    agent_input_handle: &Entity<TextareaState>,
 ) -> gpui::AnyElement {
     if choices.is_empty() {
         return div().into_any_element();

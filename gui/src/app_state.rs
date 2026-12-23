@@ -1,6 +1,8 @@
 //! 应用状态：任务列表、页签、消息流；任务持久化经 Harness 常驻服务（IPC）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 
 use opencopilet_agent::harness::storage_client::{self, TaskMessage};
 
@@ -91,6 +93,8 @@ pub struct AppState {
     pub next_id: u64,
     /// 每任务的 Agent 后台会话（key = task id；不在 Debug 输出里）。
     pub task_agents: std::collections::HashMap<u64, TaskAgent>,
+    /// 每任务的本轮取消标志（停止按钮置 true；run_turn 事件边界检查后结束）。
+    pub cancel_flags: std::collections::HashMap<u64, Arc<AtomicBool>>,
     /// 待展示的确认请求（Agent 危险操作；界面渲染按钮，点击后回传）。
     pub pending_confirm: Option<ConfirmRequest>,
     /// 确认请求接收端。
@@ -127,6 +131,7 @@ impl AppState {
             active_task: None,
             next_id: 1,
             task_agents: Default::default(),
+            cancel_flags: Default::default(),
             pending_confirm: None,
             pending_confirm_rx: None,
             agent_answers: None,
@@ -434,7 +439,13 @@ impl AppState {
         }
 
         if let Some(agent) = self.task_agents.get(&id) {
-            if !agent.session.ask(text, pinned_skills) {
+            // 新一轮前重置本轮取消标志（同一任务上一次会话已结束）。
+            let cancel = self
+                .cancel_flags
+                .entry(id)
+                .or_insert_with(|| Arc::new(AtomicBool::new(false)));
+            cancel.store(false, Ordering::Relaxed);
+            if !agent.session.ask(text, pinned_skills, cancel.clone()) {
                 self.task_agents.remove(&id);
                 let info = ChatMessage::Info("会话已断开".to_string());
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
@@ -446,6 +457,20 @@ impl AppState {
                 task.running_since = Some(std::time::Instant::now());
                 task.activity.clear();
             }
+        }
+    }
+
+    /// 停止当前正在运行的 Agent 本轮（尽力中断）。
+    ///
+    /// 置取消标志，后台 `run_turn` 在事件边界检测到后结束本轮；
+    /// 界面上立即把任务置为未运行并给一条 Info 提示。
+    pub fn stop_agent(&mut self, id: u64) {
+        if let Some(cancel) = self.cancel_flags.get(&id) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+            task.running = false;
+            task.running_since = None;
         }
     }
 

@@ -5,7 +5,8 @@
 //! 转 Info 行，confirm_request 转界面确认条（现有 ConfirmRequest UI），
 //! done 固化回答。历史回放由 Python 侧 checkpointer 承载（thread_id=task_id）。
 
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc::Sender};
 
 use anyhow::Context;
 use opencopilet_agent::harness::{
@@ -25,6 +26,8 @@ pub struct ChatRequest_ {
     pub text: String,
     /// 用户点名挂载的 skill（斜杠命令解析；空=模型自主渐进加载）。
     pub pinned_skills: Vec<String>,
+    /// 本轮取消标志：停止按钮置 true 后，事件循环在下一个事件边界中断本轮。
+    pub cancel: Arc<AtomicBool>,
 }
 
 /// 全局共享常驻服务：首个 Agent 会话启动，进程退出随 Drop 清理。
@@ -130,9 +133,15 @@ impl AgentSession {
         let handle = std::thread::spawn(move || {
             // 会话线程：循环发请求、消费事件流。
             while let Ok(req) = chat_rx.recv() {
-                if let Err(e) =
-                    run_turn(&answers, &confirms, &model_name, task_id, &req.text, &req.pinned_skills)
-                {
+                if let Err(e) = run_turn(
+                    &answers,
+                    &confirms,
+                    &model_name,
+                    task_id,
+                    &req.text,
+                    &req.pinned_skills,
+                    &req.cancel,
+                ) {
                     let _ = answers.send((task_id, "error".into(), format!("{e:#}")));
                 }
             }
@@ -144,9 +153,13 @@ impl AgentSession {
     }
 
     /// 提问（UI 线程调用）。
-    pub fn ask(&self, text: String, pinned_skills: Vec<String>) -> bool {
+    pub fn ask(&self, text: String, pinned_skills: Vec<String>, cancel: Arc<AtomicBool>) -> bool {
         self.chat_tx
-            .send(ChatRequest_ { text, pinned_skills })
+            .send(ChatRequest_ {
+                text,
+                pinned_skills,
+                cancel,
+            })
             .is_ok()
     }
 }
@@ -165,6 +178,7 @@ fn run_turn(
     task_id: u64,
     text: &str,
     pinned_skills: &[String],
+    cancel: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let model = resolve_model(model_name.as_deref()).map_err(anyhow::Error::msg)?;
     let mcp_specs: Vec<opencopilet_agent::harness::McpServerSpec> = config::load_mcp_servers()
@@ -216,6 +230,11 @@ fn run_turn(
     // 流式消费：token 追加「正在生成」的 assistant 消息，过程事件打 Info。
     let mut streaming = String::new();
     loop {
+        // 停止按钮：命中取消标志即结束本轮（尽力中断，事件边界生效）。
+        if cancel.load(Ordering::Relaxed) {
+            let _ = answers.send((task_id, "assistant".into(), "⏹ 已停止".into()));
+            return Ok(());
+        }
         let ev = {
             let svc = svc_guard
                 .as_mut()
