@@ -8,6 +8,69 @@ v1 采用 **外层 LangGraph 状态机 + 内层 deepagents 执行**的双层结�
 - 内层每个子任务是一个独立的 deepagents agent，复用 `build_agent(req, bridge, checkpointer=None)`，其中 `req` 由 `_subtask_req` 派生，继承 `id`/`model`/`workspace`/`mcp`/`dangerous_tools`，确认桥按 `req.id` 共享。
 - 外层图以 `thread_id=str(req.task_id)` 复用现有 SqliteSaver；子任务使用 `MemorySaver`（不持久化），避免双层 checkpoint 混淆。
 
+### 1.1 架构图
+
+```mermaid
+flowchart TB
+    subgraph HOST["Rust GUI 宿主进程"]
+        USER["用户对话输入"] --> SESSION["agent_session.rs<br/>编排事件 → Info 行"]
+        SESSION --> BRIDGE["Rust 宿主桥<br/>protocol.rs / service.rs · stdio 行协议"]
+    end
+
+    subgraph HARNESS["Python harness 进程"]
+        ENTRY["__main__.py<br/>单次 stdin / 常驻服务入口"]
+        ROUTER["router<br/>react / plan · 解析失败兜底 react"]
+        DIRECT["react_direct<br/>单任务 deepagent"]
+        PLANNER["planner<br/>拆解 ≤6 子任务 · 失败兜底直出"]
+        EXEC["executor<br/>v1 串行 · 隔离上下文"]
+        REVIEW["reviewer<br/>pass / gaps 验收自评"]
+        REPLAN["replanner<br/>增量重规划 · 上限 2 轮"]
+        DELIVER["deliver<br/>正常交付 / 到顶诚实交付差距"]
+        EVENTS["events.py<br/>router_decision / plan_created / plan_progress / review_result"]
+        AGENT["内层 deepagents<br/>build_agent + run_streaming · MemorySaver"]
+        CONFIRM["ConfirmBridge<br/>危险工具按 req.id 确认"]
+
+        ENTRY --> ROUTER
+        ROUTER -->|"mode=react"| DIRECT
+        ROUTER -->|"mode=plan"| PLANNER
+        PLANNER -->|"plan 非空"| EXEC
+        PLANNER -->|"plan 为空 → 兜底直出"| DELIVER
+        EXEC --> REVIEW
+        REVIEW -->|"pass=true"| DELIVER
+        REVIEW -->|"pass=false"| REPLAN
+        REPLAN -->|"轮次未达 2 次"| EXEC
+        REPLAN -->|"已达 2 轮上限"| DELIVER
+        DIRECT --> DELIVER
+        DELIVER -->|"final_answer → done"| ENTRY
+        EXEC -->|"每子任务独立 agent"| AGENT
+        DIRECT -->|"复用单任务 agent"| AGENT
+        AGENT -->|"危险工具挂起"| CONFIRM
+        ENTRY -->|"创建确认桥"| CONFIRM
+        ROUTER -.->|"router_decision"| EVENTS
+        PLANNER -.->|"plan_created"| EVENTS
+        EXEC -.->|"plan_progress"| EVENTS
+        REVIEW -.->|"review_result"| EVENTS
+        REPLAN -.->|"增量 plan_created"| EVENTS
+    end
+
+    subgraph EXTERNAL["外部依赖"]
+        LLM["_llm_json · ChatOpenAI<br/>router / planner / reviewer / replanner 共用"]
+        DB[("sessions.db<br/>SqliteSaver · thread_id=task_id")]
+    end
+
+    BRIDGE -->|"ChatRequest · stdin JSON"| ENTRY
+    ENTRY -.->|"done / error"| BRIDGE
+    EVENTS -->|"stdout JSON 行"| BRIDGE
+    BRIDGE -->|"HarnessEvent · Info 行"| SESSION
+    ROUTER --> LLM
+    PLANNER --> LLM
+    REVIEW --> LLM
+    REPLAN --> LLM
+    ENTRY -.->|"主图 checkpoint"| DB
+```
+
+图按运行边界分组：Rust GUI 宿主进程、Python harness 进程、外部依赖（LLM 与 sessions.db）。实线为控制/调用/数据流，虚线为事件与 checkpoint 旁路。节点与条件边的源码位置见 `harness/src/opencopilet_harness/orchestrator.py:317`，事件字段见 `harness/src/opencopilet_harness/events.py:49`。
+
 ## 2. 状态与图连线
 
 `OrchestState(TypedDict, total=False)` 字段：`task`、`mode`、`plan`、`sub_results`、`review`、`replan_rounds`、`final_answer`。

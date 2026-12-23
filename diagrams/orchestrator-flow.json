@@ -1,0 +1,41 @@
+{
+  "type": "flowchart",
+  "title": "OpenCopilet 编排状态机",
+  "subtitle": "LangGraph 外层图：路由 → 规划 → 执行 → 验收 → 交付",
+  "eyebrow": "orchestrator.py · run_orchestration",
+  "lang": "zh-CN",
+  "motion": "trace",
+  "nodes": [
+    {"id":"start","label":"START","shape":"terminal","row":0,"col":2},
+    {"id":"router","label":"router","shape":"decision","row":1,"col":2},
+    {"id":"react","label":"react_direct","row":2,"col":0},
+    {"id":"planner","label":"planner","shape":"decision","row":2,"col":2},
+    {"id":"executor","label":"executor","row":3,"col":2},
+    {"id":"reviewer","label":"reviewer","shape":"decision","row":4,"col":2},
+    {"id":"replanner","label":"replanner","shape":"decision","row":4,"col":4},
+    {"id":"deliver","label":"deliver","focal":true,"row":6,"col":2},
+    {"id":"end","label":"END","shape":"terminal","row":7,"col":2}
+  ],
+  "edges": [
+    ["start","router","","primary"],
+    ["router","react","mode=react"],
+    ["router","planner","mode=plan","primary"],
+    ["planner","deliver","plan 空"],
+    ["planner","executor","plan 非空","primary"],
+    ["executor","reviewer","","primary"],
+    ["reviewer","deliver","验收 pass","primary"],
+    ["reviewer","replanner","验收 fail"],
+    ["replanner","executor","轮次 < 2"],
+    ["replanner","deliver","轮次 ≥ 2"],
+    ["react","deliver",""],
+    ["deliver","end","","primary"]
+  ],
+  "evidence": [
+    {"id":"router","file":"harness/src/opencopilet_harness/orchestrator.py","line":115},
+    {"id":"planner","file":"harness/src/opencopilet_harness/orchestrator.py","line":135},
+    {"id":"executor","file":"harness/src/opencopilet_harness/orchestrator.py","line":200},
+    {"id":"reviewer","file":"harness/src/opencopilet_harness/orchestrator.py","line":220},
+    {"id":"replanner","file":"harness/src/opencopilet_harness/orchestrator.py","line":253},
+    {"id":"deliver","file":"harness/src/opencopilet_harness/orchestrator.py","line":289}
+  ]
+}

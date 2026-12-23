@@ -775,7 +775,8 @@ fn agent_pane(
             pane.child(
                 div()
                     .flex()
-                    .items_center()
+                    .flex_col()
+                    .flex_shrink_0()
                     .gap_2()
                     .px_3()
                     .py_2()
@@ -784,40 +785,49 @@ fn agent_pane(
                     .border_color(rgb(0x8a6d00))
                     .child(
                         div()
-                            .flex_1()
+                            .w_full()
+                            .whitespace_normal()
                             .text_sm()
                             .text_color(rgb(0xffd43b))
                             .child(format!("⚠️ {summary}")),
                     )
                     .child(
                         div()
-                            .id("confirm-allow")
-                            .rounded_md()
-                            .px_3()
-                            .py_1()
-                            .bg(rgb(0x2f9e44))
-                            .text_sm()
-                            .text_color(rgb(0xffffff))
-                            .child("允许")
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.state.update(cx, |s, _cx| s.answer_confirm(true));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("confirm-deny")
-                            .rounded_md()
-                            .px_3()
-                            .py_1()
-                            .bg(rgb(0xc92a2a))
-                            .text_sm()
-                            .text_color(rgb(0xffffff))
-                            .child("拒绝")
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.state.update(cx, |s, _cx| s.answer_confirm(false));
-                                cx.notify();
-                            })),
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("confirm-allow")
+                                    .flex_shrink_0()
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_1()
+                                    .bg(rgb(0x2f9e44))
+                                    .text_sm()
+                                    .text_color(rgb(0xffffff))
+                                    .child("允许")
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.state.update(cx, |s, _cx| s.answer_confirm(true));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("confirm-deny")
+                                    .flex_shrink_0()
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_1()
+                                    .bg(rgb(0xc92a2a))
+                                    .text_sm()
+                                    .text_color(rgb(0xffffff))
+                                    .child("拒绝")
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.state.update(cx, |s, _cx| s.answer_confirm(false));
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
         })

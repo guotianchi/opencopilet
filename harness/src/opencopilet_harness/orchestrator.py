@@ -10,8 +10,9 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from typing_extensions import TypedDict
 
@@ -120,7 +121,7 @@ def router_node(state: OrchestState, req: ChatRequest) -> dict[str, Any]:
         "简单任务：单一目标、一步可完成、无需多阶段产出。"
         "复杂任务：多步骤、多产出物、需要先拆解再逐项执行。"
         '只输出 JSON：{"mode": "react"|"plan", "reason": "一句话理由"}',
-        state["task"],
+        state.get("task", ""),
     )
     mode = "react"
     reason = "router 不可用，兜底直接执行"
@@ -139,7 +140,7 @@ def planner_node(state: OrchestState, req: ChatRequest, bridge: Any = None) -> d
         '只输出 JSON：{"plan": [{"id": "s1", "title": "短标题", '
         '"description": "要做什么与验收标准", "depends_on": ["前置子任务 id"]}]}。'
         "子任务数量控制在 2-6 个；id 用 s1/s2/…递增；无依赖则 depends_on 为空数组。",
-        state["task"],
+        state.get("task", ""),
     )
     plan_list = plan.get("plan") if isinstance(plan, dict) else None
     # 兜底：单任务直出（等价 react 路径），避免规划失败卡死。
@@ -171,10 +172,10 @@ def _summarize_context(state: OrchestState, current: dict[str, Any]) -> str:
     plan_lines = [
         f"- {s['id']} {s['title']}：{s['description']}"
         + (f"（依赖：{','.join(s['depends_on'])}）" if s["depends_on"] else "")
-        for s in state["plan"]
+        for s in state.get("plan", [])
     ]
     prior = [
-        f"{sid}（{state['plan'][_idx_of(state, sid)]['title']}）的结果：{res}"
+        f"{sid}（{state.get('plan', [])[_idx_of(state, sid)]['title']}）的结果：{res}"
         for sid, res in state.get("sub_results", {}).items()
         if sid != current["id"]
     ]
@@ -190,19 +191,19 @@ def _summarize_context(state: OrchestState, current: dict[str, Any]) -> str:
 
 
 def _idx_of(state: OrchestState, sub_id: str) -> int:
-    for i, s in enumerate(state["plan"]):
+    for i, s in enumerate(state.get("plan", [])):
         if s["id"] == sub_id:
             return i
     return 0
 
 
-def executor_node(state: OrchestState, req: ChatRequest, bridge: Any, checkpointer: Any):
+def executor_node(state: OrchestState, req: ChatRequest, bridge: Any, _checkpointer: Any):
     """串行执行全部子任务（v1）；每个子任务独立 deepagent + MemorySaver。
 
     返回更新 dict；事件逐子任务发射（running/done/failed）。
     """
     sub_results: dict[str, str] = dict(state.get("sub_results") or {})
-    for sub in state["plan"]:
+    for sub in state.get("plan", []):
         event_plan_progress(req.id, sub["id"], "running", "")
         sub_req = _subtask_req(req, _summarize_context(state, sub))
         try:
@@ -219,7 +220,7 @@ def executor_node(state: OrchestState, req: ChatRequest, bridge: Any, checkpoint
 def reviewer_node(state: OrchestState, req: ChatRequest) -> dict[str, Any]:
     """LLM 自评：pass 交付；fail 转 replanner。gaps 同时记录失败子任务。"""
     sub_lines = []
-    for sub in state["plan"]:
+    for sub in state.get("plan", []):
         res = state.get("sub_results", {}).get(sub["id"], "")
         failed = not res.strip()
         sub_lines.append(
@@ -231,7 +232,7 @@ def reviewer_node(state: OrchestState, req: ChatRequest) -> dict[str, Any]:
         "你是验收员。对照总体任务与各子任务结果，判断任务是否已按要求完成。"
         '只输出 JSON：{"pass": true|false, "gaps": ["未达成或偏差点"]}。'
         "pass=false 时 gaps 必须具体、可执行（指出缺什么/错什么），不要泛泛而谈。",
-        f"总体任务：{state['task']}\n\n各子任务结果：\n" + "\n".join(sub_lines),
+        f"总体任务：{state.get('task', '')}\n\n各子任务结果：\n" + "\n".join(sub_lines),
     )
     passed = bool(isinstance(verdict, dict) and verdict.get("pass") is True)
     gaps = (
@@ -243,7 +244,7 @@ def reviewer_node(state: OrchestState, req: ChatRequest) -> dict[str, Any]:
     return {
         "review": {"pass": passed, "gaps": gaps},
         "failed_subs": {
-            s["id"]: "执行失败" for s in state["plan"]
+            s["id"]: "执行失败" for s in state.get("plan", [])
             if not state.get("sub_results", {}).get(s["id"], "").strip()
         },
     }
@@ -254,7 +255,7 @@ def replanner_node(state: OrchestState, req: ChatRequest) -> dict[str, Any]:
     rounds = int(state.get("replan_rounds") or 0) + 1
     done_lines = [
         f"[{s['id']}] {s['title']} → {(state.get('sub_results', {}) or {}).get(s['id'], '')[:200]}"
-        for s in state["plan"]
+        for s in state.get("plan", [])
         if state.get("sub_results", {}).get(s["id"], "").strip()
     ]
     gaps = state.get("review", {}).get("gaps", [])
@@ -264,7 +265,7 @@ def replanner_node(state: OrchestState, req: ChatRequest) -> dict[str, Any]:
         "生成一份修正后的完整子任务计划（已完成且达标的子任务可原样保留，"
         "新增或修正的子任务写清楚要补什么）。"
         '只输出 JSON：{"plan": [{"id","title","description","depends_on"}]}，id 用 r1/r2/… 递增。',
-        f"总体任务：{state['task']}\n\n已完成成果：\n" + ("\n".join(done_lines) or "（无）")
+        f"总体任务：{state.get('task', '')}\n\n已完成成果：\n" + ("\n".join(done_lines) or "（无）")
         + "\n\n未达成项（gaps）：\n" + "\n".join(f"- {g}" for g in gaps),
     )
     plan_list = new_plan.get("plan") if isinstance(new_plan, dict) else None
@@ -305,7 +306,7 @@ def _compose_answer(state: OrchestState) -> str:
     if state.get("mode") == "react" or len(state.get("plan") or []) == 0:
         return state.get("final_answer") or ""
     lines = []
-    for sub in state["plan"]:
+    for sub in state.get("plan", []):
         res = state.get("sub_results", {}).get(sub["id"], "")
         lines.append(f"### {sub['title']}\n{res or '（执行失败，见差距报告）'}")
     return "\n\n".join(lines)
@@ -320,15 +321,13 @@ def run_orchestration(req: ChatRequest, bridge: Any, checkpointer: Any) -> str:
     内层子任务的 token/tool 事件由 run_streaming 直接发射（同 req.id），
     外层节点事件（router/plan/review）在各节点内发射。
     """
-    from langgraph.checkpoint.memory import MemorySaver
-
     g = StateGraph(OrchestState)
-    g.add_node("router", lambda s: router_node(s, req))
-    g.add_node("planner", lambda s: planner_node(s, req, bridge))
-    g.add_node("executor", lambda s: executor_node(s, req, bridge, checkpointer))
-    g.add_node("reviewer", lambda s: reviewer_node(s, req))
-    g.add_node("replanner", lambda s: replanner_node(s, req))
-    g.add_node("react_direct", lambda s: _react_direct_node(s, req, bridge))
+    g.add_node("router", lambda state: router_node(cast(OrchestState, state), req))
+    g.add_node("planner", lambda state: planner_node(cast(OrchestState, state), req, bridge))
+    g.add_node("executor", lambda state: executor_node(cast(OrchestState, state), req, bridge, checkpointer))
+    g.add_node("reviewer", lambda state: reviewer_node(cast(OrchestState, state), req))
+    g.add_node("replanner", lambda state: replanner_node(cast(OrchestState, state), req))
+    g.add_node("react_direct", lambda state: _react_direct_node(cast(OrchestState, state), req, bridge))
     g.add_node("deliver", deliver_node)
 
     g.add_edge(START, "router")
@@ -355,7 +354,7 @@ def run_orchestration(req: ChatRequest, bridge: Any, checkpointer: Any) -> str:
     g.add_edge("deliver", END)
 
     app = g.compile(checkpointer=checkpointer if req.task_id is not None else None)
-    config: dict[str, Any] = {"recursion_limit": 50}
+    config: RunnableConfig = {"recursion_limit": 50}
     if req.task_id is not None:
         config["configurable"] = {"thread_id": str(req.task_id)}
 
@@ -380,7 +379,7 @@ def _first_user_text(req: ChatRequest) -> str:
     return ""
 
 
-def _react_direct_node(state: OrchestState, req: ChatRequest, bridge: Any) -> dict[str, Any]:
+def _react_direct_node(_state: OrchestState, req: ChatRequest, bridge: Any) -> dict[str, Any]:
     """react 模式：单任务直接跑现有 deepagent，结果进 final_answer。"""
     agent, warnings = build_agent(req, bridge, checkpointer=None)
     answer = run_streaming(agent, req, warnings)

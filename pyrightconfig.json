@@ -4,5 +4,6 @@
   "venvPath": "harness",
   "venv": ".venv",
   "pythonVersion": "3.13",
-  "typeCheckingMode": "standard"
+  "typeCheckingMode": "standard",
+  "reportTypedDictNotRequiredAccess": "none"
 }

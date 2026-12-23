@@ -51,7 +51,7 @@ def event_router_decision(req_id: str, mode: str, reason: str) -> None:
     emit({"type": "router_decision", "id": req_id, "mode": mode, "reason": reason})
 
 
-def event_plan_created(req_id: str, mode: str, plan: List[Dict[str, Any]]) -> None:
+def event_plan_created(req_id: str, mode: str, plan: list[dict[str, Any]]) -> None:
     """plan 创建：plan = [{id,title,description,depends_on}]。"""
     emit({"type": "plan_created", "id": req_id, "mode": mode, "plan": plan})
 
@@ -70,7 +70,7 @@ def event_plan_progress(
 
 
 def event_review_result(
-    req_id: str, ok: bool, gaps: List[str], rounds_left: int
+    req_id: str, ok: bool, gaps: list[str], rounds_left: int
 ) -> None:
     """验收结论：ok=是否通过；gaps=未达成项；rounds_left=剩余重规划次数。"""
     emit({

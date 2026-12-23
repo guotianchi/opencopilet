@@ -10,6 +10,10 @@
     "langchain",
     "streamable",
     "langgraph",
-    "MPMC"
+    "MPMC",
+    "Orchest",
+    "replanner",
+    "Replanner",
+    "deepagent"
   ]
 }
