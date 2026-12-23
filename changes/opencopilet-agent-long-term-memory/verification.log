@@ -1,0 +1,17 @@
+=== memory-tests.py ===
+test_create_deep_agent_receives_memory_absolute_path (__main__.BuildAgentMemoryTests.test_create_deep_agent_receives_memory_absolute_path) ... ok
+test_existing_file_not_overwritten (__main__.MemoryFileTests.test_existing_file_not_overwritten) ... ok
+test_first_call_creates_template (__main__.MemoryFileTests.test_first_call_creates_template) ... ok
+test_path_is_absolute (__main__.MemoryFileTests.test_path_is_absolute) ... ok
+test_middleware_loads_and_injects (__main__.MemoryInjectTests.test_middleware_loads_and_injects) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.597s
+
+OK
+=== orchestrator-tests.py ===
+PASS 用例1: router 坏输出兜底 react，直达交付
+PASS 用例2: plan 串行执行→验收 pass→按子任务结果组装交付
+PASS 用例3: fail→增量重规划(保留流程)→2 次到顶诚实交付差距报告
+PASS 用例4: planner 失败兜底单任务直出（react 等价）
+ALL ORCHESTRATOR TESTS PASSED

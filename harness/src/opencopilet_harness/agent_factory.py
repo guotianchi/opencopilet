@@ -118,6 +118,7 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
         middleware=middleware,
         checkpointer=checkpointer,
         skills=skill_dirs,
+        memory=[_ensure_memory_file()],
         backend=backend,
     )
     return agent, warnings
@@ -138,6 +139,31 @@ def _skill_dirs(workspace_root: str) -> list[str]:
     if os.path.isdir(home_candidate):
         return [home_candidate]
     return []
+
+
+# 长期记忆：跨任务全局共享的 AGENTS.md（用户偏好 / 环境约定 / 长期事实）
+_MEMORY_TEMPLATE = "# 用户偏好\n\n# 环境与约定\n\n# 长期事实\n"
+
+
+def _memory_path() -> str:
+    """长期记忆文件绝对路径（~/.config/opencopilet/memory/AGENTS.md）。
+
+    LocalShellBackend 不展开 `~`，必须在此 expanduser 成绝对路径。
+    """
+    return os.path.expanduser("~/.config/opencopilet/memory/AGENTS.md")
+
+
+def _ensure_memory_file() -> str:
+    """确保记忆文件存在（首次写入模板，已存在不覆盖），返回绝对路径。
+
+    MemoryMiddleware 要求文件已存在（edit_file 不会新建文件）。
+    """
+    path = _memory_path()
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(_MEMORY_TEMPLATE)
+    return path
 
 
 def run_streaming(agent: Any, req: ChatRequest, warnings: list[str]) -> str:
