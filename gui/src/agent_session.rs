@@ -229,6 +229,8 @@ fn run_turn(
 
     // 流式消费：token 追加「正在生成」的 assistant 消息，过程事件打 Info。
     let mut streaming = String::new();
+    // 子任务中间输出的行缓冲（channel=info 的 token 聚合为整行后进活动日志）。
+    let mut sub_log = String::new();
     loop {
         // 停止按钮：命中取消标志即结束本轮（尽力中断，事件边界生效）。
         if cancel.load(Ordering::Relaxed) {
@@ -251,6 +253,19 @@ fn run_turn(
         match ev.kind.as_str() {
             "token" => {
                 if let Some(t) = ev.text {
+                    // channel=info：子任务中间输出，进活动日志滚动（聚合成行），
+                    // 不进聊天区；聊天区只出现 synthesizer 的最终统一结论。
+                    if ev.channel.as_deref() == Some("info") {
+                        sub_log.push_str(&t);
+                        if t.contains('\n') {
+                            let line = sub_log.trim_end().to_string();
+                            sub_log.clear();
+                            if !line.is_empty() {
+                                let _ = answers.send((task_id, "info".into(), line));
+                            }
+                        }
+                        continue;
+                    }
                     streaming.push_str(&t);
                     // UI 契约是增量追加（poll_agent 对 stream 做 push_str），
                     // 这里必须发增量片段；发全量会导致消息内容滚雪球重复。
@@ -399,6 +414,12 @@ fn run_turn(
                     .context("发送确认回传失败")?;
             }
             "done" => {
+                // 子任务日志残行冲刷。
+                let rest = sub_log.trim_end().to_string();
+                if !rest.is_empty() {
+                    let _ = answers.send((task_id, "info".into(), rest));
+                    sub_log.clear();
+                }
                 // 终态：固化回答（stream 阶段的半成品已由 UI 替换）。
                 // final_answer 为空时回退用已累积的流文本，避免回答整体消失。
                 let answer = match ev.answer {

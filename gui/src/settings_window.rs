@@ -721,23 +721,116 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// 工具配置页：只读技能列表。
-    fn render_skills_panel(&mut self, _cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// 保存联网搜索强度档位（写入 config.toml；Python 侧下次搜索即读取生效）。
+    fn save_web_search_level(&mut self, level: &'static str, cx: &mut Context<Self>) {
+        let result = config::load().and_then(|mut cfg| {
+            cfg.web_search_level = Some(level.to_string());
+            config::save(&cfg)
+        });
+        self.status = Some(match &result {
+            Ok(()) => format!("搜索强度已设为 {level}"),
+            Err(e) => format!("保存失败：{e:#}"),
+        });
+        cx.notify();
+    }
+
+    /// 联网搜索强度选择行（快速 / 标准 / 深度）。
+    fn render_web_search_levels(&self, cfg: &config::Config, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let current = config::normalize_web_search_level(cfg.web_search_level.as_deref());
+        let labels = [
+            ("fast", "快速"),
+            ("standard", "标准"),
+            ("deep", "深度"),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_w(px(640.))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x666680))
+                    .child("快速：标题+摘要，5 条 · 标准：附正文，3 条 · 深度：抓取网页全文，2 条"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(labels.into_iter().map(|(value, label)| {
+                        let active = current == value;
+                        let id = SharedString::from(format!("web-search-level-{value}"));
+                        div()
+                            .id(id)
+                            .rounded_md()
+                            .px_4()
+                            .py_2()
+                            .text_sm()
+                            .bg(if active { rgb(0x3b5bdb) } else { rgb(0x24243a) })
+                            .text_color(if active { rgb(0xffffff) } else { rgb(0xa0a0b8) })
+                            .hover(|h| h.bg(rgb(0x2c2c44)))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.save_web_search_level(value, cx);
+                            }))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// 工具配置页：联网搜索与技能两个独立小节，中间以分割线隔开。
+    fn render_skills_panel(
+        &mut self,
+        cfg: &config::Config,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let levels_row = self.render_web_search_levels(cfg, cx);
         div()
             .flex()
             .flex_col()
             .gap_4()
+            // 小节一：联网搜索（自带标题，与技能列表无视觉耦合）。
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(div().text_lg().child("工具配置"))
+                    .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(0x666680))
-                            .child("只读展示 ~/.agents/skills/ 下的技能目录"),
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().text_color(rgb(0x748ffc)).child("联网搜索"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x666680))
+                                    .child("基于 Tavily；档位保存后下一次搜索立即生效"),
+                            ),
+                    )
+                    .child(levels_row),
+            )
+            // 分割线：两个小节之间。
+            .child(div().h(px(1.)).w_full().bg(rgb(0x2a2a3a)))
+            // 小节二：技能列表。
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().text_color(rgb(0x748ffc)).child("技能"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x666680))
+                                    .child("只读展示 ~/.agents/skills/ 下的技能目录"),
+                            ),
                     ),
             )
             .when(self.skills.is_empty(), |panel| {
@@ -816,7 +909,7 @@ impl gpui::Render for SettingsWindow {
         let panel = match self.page {
             SettingsPage::Models => self.render_models_panel(&cfg, window, cx),
             SettingsPage::Mcp => self.render_mcp_panel(&cfg, window, cx),
-            SettingsPage::Skills => self.render_skills_panel(cx),
+            SettingsPage::Skills => self.render_skills_panel(&cfg, cx),
         };
 
         let nav_models = nav_models

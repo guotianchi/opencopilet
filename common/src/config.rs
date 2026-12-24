@@ -23,6 +23,24 @@ pub struct Config {
     /// 旧版内嵌 MCP 服务（v1 兼容）：首次读取迁移到 mcp.json，保存时不再写入。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub servers: HashMap<String, McpServerConfig>,
+    /// 联网搜索强度档位：`fast` | `standard` | `deep`（缺省视为 `fast`）。
+    ///
+    /// Python 侧 web_search 每次工具调用直接读该字段，因此 GUI 保存后立即生效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search_level: Option<String>,
+}
+
+/// 联网搜索强度的合法档位（顺序即 GUI 展示顺序）。
+pub const WEB_SEARCH_LEVELS: [&str; 3] = ["fast", "standard", "deep"];
+
+/// 归一化档位名；非法或缺省一律回退 `fast`。
+pub fn normalize_web_search_level(raw: Option<&str>) -> String {
+    let value = raw.unwrap_or_default().trim().to_lowercase();
+    if WEB_SEARCH_LEVELS.contains(&value.as_str()) {
+        value
+    } else {
+        WEB_SEARCH_LEVELS[0].to_string()
+    }
 }
 
 /// OpenAI 兼容的大模型配置。
@@ -280,6 +298,7 @@ mod tests {
             }],
             model: None,
             servers,
+            web_search_level: Some("standard".to_string()),
         }
     }
 
@@ -380,6 +399,33 @@ api_key = "old-key"
         assert!(config.model_by_name("gpt-4o").is_some());
         assert!(config.model_by_name("no-such").is_none());
         assert_eq!(config.active_model().unwrap().name, "gpt-4o");
+    }
+
+    #[test]
+    fn web_search_level_roundtrips_and_defaults() {
+        // 有值：往返保持原样。
+        let mut cfg = sample_config();
+        cfg.web_search_level = Some("deep".to_string());
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("web_search_level"));
+        let parsed: Config = toml::from_str::<Config>(&text).unwrap();
+        assert_eq!(parsed.web_search_level.as_deref(), Some("deep"));
+
+        // 旧配置无该字段：解析为 None，归一化后回退 fast。
+        let legacy = sample_config();
+        let text = toml::to_string_pretty(&{
+            let mut c = legacy;
+            c.web_search_level = None;
+            c
+        })
+        .unwrap();
+        assert!(!text.contains("web_search_level"), "缺省不写盘");
+        let parsed: Config = toml::from_str::<Config>(&text).unwrap();
+        assert!(parsed.web_search_level.is_none());
+        assert_eq!(normalize_web_search_level(None), "fast");
+        assert_eq!(normalize_web_search_level(Some("standard")), "standard");
+        assert_eq!(normalize_web_search_level(Some(" DEEP ")), "deep");
+        assert_eq!(normalize_web_search_level(Some("bogus")), "fast");
     }
 
     #[test]

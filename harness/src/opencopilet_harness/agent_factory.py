@@ -13,6 +13,7 @@ from typing import Any
 from .confirm import ConfirmBridge, DangerousToolConfirmMiddleware
 from .events import (
     args_summary,
+    event_info,
     event_skill_loaded,
     event_subagent_done,
     event_subagent_start,
@@ -23,6 +24,7 @@ from .events import (
     summarize_content,
 )
 from .protocol import ChatRequest, McpServerSpec
+from .web_search import internet_search
 
 
 def _build_mcp_tools(servers: list[McpServerSpec]) -> tuple[list[Any], list[str]]:
@@ -76,10 +78,17 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
         base_url=req.model.base_url,
         api_key=SecretStr(req.model.api_key),
         streaming=True,
+        # 子任务要产出完整清单/长文档；不设上限时兼容端点的默认输出额度
+        # 会在中途切断（表现为"仅包含 1 个景点/1 项美食"式截断）。
+        max_tokens=8192,
     )
 
     mcp_tools, mcp_warnings = _build_mcp_tools(req.mcp_servers)
     warnings.extend(mcp_warnings)
+
+    # 外网搜索：Tavily。强度档位由 GUI 写入 config.toml，工具每次调用自行读盘，
+    # 因此这里无需把档位随请求传入（见 web_search._read_level）。
+    tools = [internet_search, *mcp_tools]
 
     # skill 目录（固定 ~/.agents/skills/，与 Rust 侧 scan_skills 同源）。
     # 存在才传给 create_deep_agent（挂 SkillsMiddleware，渐进式按需加载）。
@@ -107,9 +116,11 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
 
     agent = create_deep_agent(
         model=llm,
-        tools=mcp_tools,
+        tools=tools,
         system_prompt=(
-            "你是 OpenCopilet 助手，可以调用 MCP 工具与文件系统工具完成任务。"
+            "你是 OpenCopilet 助手，可以调用 MCP 工具、文件系统工具与外网搜索完成任务。"
+            "需要时效性或外部事实时调用 internet_search（可传 time_range 限定 day/week/"
+            "month/year 缩小时间范围），并用它给出的 URL 作为信息来源。"
             "接到复杂任务先用 write_todos 拆解清单，逐项推进并保持清单更新。"
             "运行 skill 中的脚本时：脚本位于该 skill 的 scripts/ 子目录，用 SKILL.md "
             "path 字段指向的绝对路径拼出绝对脚本路径再 execute，不要用相对路径"
@@ -166,8 +177,15 @@ def _ensure_memory_file() -> str:
     return path
 
 
-def run_streaming(agent: Any, req: ChatRequest, warnings: list[str]) -> str:
-    """流式执行：messages + updates 双模式派生协议事件，返回最终回答。"""
+def run_streaming(
+    agent: Any, req: ChatRequest, warnings: list[str], token_channel: str = "stream"
+) -> str:
+    """流式执行：messages + updates 双模式派生协议事件，返回最终回答。
+
+    token_channel：token 事件回传给 GUI 的 role。主任务直答用 "stream"
+    （进聊天区流式渲染）；plan 模式的子任务用 "info"（进活动日志滚动，
+    中间结果不在聊天区展示）。
+    """
     messages = [{"role": m.role, "content": m.content} for m in req.messages]
     config: dict[str, Any] = {"recursion_limit": max(4, int(req.stop.max_rounds) * 2)}
     if req.task_id is not None:
@@ -189,6 +207,19 @@ def run_streaming(agent: Any, req: ChatRequest, warnings: list[str]) -> str:
     if req.task_id is not None:
         initial["skills_metadata"] = None
 
+    # 挂 checkpointer 后历史消息会跨轮累积，节点更新里的 messages 也含历史条目。
+    # 记录本轮开始前的消息数，只把新增条目当作本轮事件，避免历史被重复派发
+    # （表现为界面同一条回答出现两次）。
+    seen_message_ids: set[str] = set()
+
+    def _is_new(msg: Any) -> bool:
+        mid = getattr(msg, "id", None)
+        if mid is not None and mid in seen_message_ids:
+            return False
+        if mid is not None:
+            seen_message_ids.add(str(mid))
+        return True
+
     for mode, chunk in agent.stream(
         initial,
         config=config,
@@ -201,10 +232,16 @@ def run_streaming(agent: Any, req: ChatRequest, warnings: list[str]) -> str:
             if cls == "AIMessageChunk" or cls.endswith("AIMessageChunk"):
                 text = getattr(msg, "content", None)
                 if isinstance(text, str) and text:
-                    event_token(req.id, text)
+                    if token_channel == "info":
+                        # 子任务中间输出：走活动日志滚动，不进聊天区。
+                        event_info(req.id, text)
+                    else:
+                        event_token(req.id, text)
                 continue
             # ToolMessage：工具结果（经 messages 流拿到最终状态）
             if cls == "ToolMessage":
+                if not _is_new(msg):
+                    continue
                 name = getattr(msg, "name", "") or ""
                 event_tool_result(
                     req.id, name, status_of(msg), summarize_content(getattr(msg, "content", ""))
@@ -235,8 +272,8 @@ def run_streaming(agent: Any, req: ChatRequest, warnings: list[str]) -> str:
             skill_read = _extract_skill_read(update)
             if skill_read is not None:
                 event_skill_loaded(req.id, skill_read)
-            # 最终回答：最后一个 AI 消息
-            answer = _extract_final_answer(update)
+            # 最终回答：最后一个 AI 消息（仅本轮新增，历史条目已被 _is_new 记过）
+            answer = _extract_final_answer(update, _is_new)
             if answer:
                 final_answer = answer
 
@@ -297,8 +334,12 @@ def _extract_skill_read(update: dict[str, Any]) -> str | None:
     return None
 
 
-def _extract_final_answer(update: dict[str, Any]) -> str:
-    """节点更新里最后一条 AI 消息的文本（无工具调用时视为回答）。"""
+def _extract_final_answer(update: dict[str, Any], is_new: Any = None) -> str:
+    """节点更新里最后一条 AI 消息的文本（无工具调用时视为回答）。
+
+    挂 checkpointer 后 update 会带历史消息；给定时用 is_new 过滤，
+    只认本轮新增的回答，避免历史回答被再次派发导致界面重复。
+    """
     msgs = update.get("messages")
     if not isinstance(msgs, list):
         return ""
@@ -308,6 +349,8 @@ def _extract_final_answer(update: dict[str, Any]) -> str:
         if cls not in ("AIMessage", "AIMessageChunk"):
             continue
         if getattr(m, "tool_calls", None):
+            continue
+        if is_new is not None and not is_new(m):
             continue
         content = getattr(m, "content", None)
         if isinstance(content, str) and content.strip():

@@ -94,9 +94,48 @@ class Storage:
         return cur.rowcount > 0
 
     def delete_task(self, task_id: int) -> bool:
+        """删除任务：元数据 + 该 thread 的全部 checkpoint / writes。
+
+        只删 tasks 会留下孤儿 checkpoint；新建任务时 next_task_id 复用同一
+        id，就会读到已删任务的对话历史。
+        """
         with self._lock, self._conn:
             cur = self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            for table in self._checkpoint_tables():
+                self._conn.execute(
+                    f"DELETE FROM {table} WHERE thread_id = ?", (str(task_id),)
+                )
         return cur.rowcount > 0
+
+    def _checkpoint_tables(self) -> list[str]:
+        """当前库里实际存在的 checkpoint 相关表（老库无 checkpoint_writes）。"""
+        rows = self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+        names = {r[0] for r in rows}
+        return [t for t in ("checkpoints", "writes", "checkpoint_writes") if t in names]
+
+    def purge_orphan_checkpoints(self) -> int:
+        """清理 tasks 表里已不存在的 thread（历史遗留孤儿数据）；返回删除条数。"""
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT DISTINCT thread_id FROM checkpoints"
+            ).fetchall()
+            alive = {
+                str(r[0])
+                for r in self._conn.execute("SELECT id FROM tasks").fetchall()
+            }
+            tables = self._checkpoint_tables()
+            removed = 0
+            for (thread_id,) in rows:
+                if thread_id in alive:
+                    continue
+                for table in tables:
+                    self._conn.execute(
+                        f"DELETE FROM {table} WHERE thread_id = ?", (thread_id,)
+                    )
+                removed += 1
+            return removed
 
     # ---------- messages（经 checkpointer 线程状态） ----------
 

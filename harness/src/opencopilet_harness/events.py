@@ -22,6 +22,11 @@ def event_token(req_id: str, text: str) -> None:
     emit({"type": "token", "id": req_id, "text": text})
 
 
+def event_info(req_id: str, text: str) -> None:
+    """过程信息：GUI 侧进活动日志滚动，不进聊天区（子任务中间输出用）。"""
+    emit({"type": "token", "id": req_id, "channel": "info", "text": text})
+
+
 def event_tool_call(req_id: str, name: str, args: dict[str, Any]) -> None:
     emit({"type": "tool_call", "id": req_id, "name": name, "args": args})
 

@@ -162,6 +162,9 @@ pub struct HarnessEvent {
     /// token：增量文本。
     #[serde(default)]
     pub text: Option<String>,
+    /// token 通道："stream"（聊天区流式）| "info"（活动日志滚动，子任务中间输出）。
+    #[serde(default)]
+    pub channel: Option<String>,
     /// confirm_request / tool_call 等：负载。
     #[serde(default)]
     pub confirm_id: Option<String>,

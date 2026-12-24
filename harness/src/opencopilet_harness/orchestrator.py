@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any, cast
 
 from langchain_core.runnables import RunnableConfig
@@ -54,6 +55,34 @@ class OrchestState(TypedDict, total=False):
     review: dict[str, Any]
     replan_rounds: int
     final_answer: str
+
+
+def _llm_text(req: ChatRequest, system: str, user: str) -> str:
+    """非流式 LLM 自由文本调用：返回原始文本，失败返回空串。
+
+    供 synthesizer 等不需要结构化 JSON 的环节使用；每次调用独立会话。
+    """
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from langchain_openai import ChatOpenAI
+    from pydantic import SecretStr
+
+    try:
+        llm = ChatOpenAI(
+            model=req.model.name,
+            base_url=req.model.base_url,
+            api_key=SecretStr(req.model.api_key),
+            streaming=False,
+            temperature=0.3,
+            max_tokens=8192,  # 长清单/长方案场景防模型侧截断
+        )
+        resp = llm.invoke([
+            SystemMessage(content=system),
+            HumanMessage(content=user),
+        ])
+        return str(resp.content).strip()
+    except Exception as e:  # noqa: BLE001 - 总结失败由调用方兜底
+        print(f"[synthesizer] 总结生成失败：{e}", file=sys.stderr)  # noqa: T201
+        return ""
 
 
 def _llm_json(req: ChatRequest, system: str, user: str) -> dict[str, Any] | None:
@@ -132,7 +161,9 @@ def router_node(state: OrchestState, req: ChatRequest) -> dict[str, Any]:
     return {"mode": mode, "router_reason": reason}
 
 
-def planner_node(state: OrchestState, req: ChatRequest, bridge: Any = None) -> dict[str, Any]:
+def planner_node(
+    state: OrchestState, req: ChatRequest, bridge: Any = None, checkpointer: Any = None
+) -> dict[str, Any]:
     """拆解子任务；解析失败重试一次（_llm_json 内），仍失败兜底单任务直出。"""
     plan = _llm_json(
         req,
@@ -147,7 +178,8 @@ def planner_node(state: OrchestState, req: ChatRequest, bridge: Any = None) -> d
     # planner→deliver 边上 plan 为空即直通；final_answer 在此就地执行填入。
     if not isinstance(plan_list, list) or not plan_list:
         event_plan_created(req.id, "plan", [])
-        agent, warnings = build_agent(req, bridge, checkpointer=None)
+        # 兜底直通同样要落库：否则这轮对话重启后消失。
+        agent, warnings = build_agent(req, bridge, checkpointer=checkpointer)
         answer = run_streaming(agent, req, warnings)
         return {"plan": [], "mode": "react", "final_answer": answer or ""}
     normalized: list[dict[str, Any]] = []
@@ -200,6 +232,9 @@ def _idx_of(state: OrchestState, sub_id: str) -> int:
 def executor_node(state: OrchestState, req: ChatRequest, bridge: Any, _checkpointer: Any):
     """串行执行全部子任务（v1）；每个子任务独立 deepagent + MemorySaver。
 
+    子任务的 token 流走 info 通道（活动日志滚动），不在聊天区展示；
+    聊天区只出现 synthesizer 的最终统一结论。
+
     返回更新 dict；事件逐子任务发射（running/done/failed）。
     """
     sub_results: dict[str, str] = dict(state.get("sub_results") or {})
@@ -208,7 +243,7 @@ def executor_node(state: OrchestState, req: ChatRequest, bridge: Any, _checkpoin
         sub_req = _subtask_req(req, _summarize_context(state, sub))
         try:
             agent, warnings = build_agent(sub_req, bridge, checkpointer=None)
-            answer = run_streaming(agent, sub_req, warnings)
+            answer = run_streaming(agent, sub_req, warnings, token_channel="info")
             sub_results[sub["id"]] = (answer or "").strip() or "（无输出）"
             event_plan_progress(req.id, sub["id"], "done", sub_results[sub["id"]][:200])
         except Exception as e:  # noqa: BLE001 - 单子任务失败不拖垮整体
@@ -217,21 +252,49 @@ def executor_node(state: OrchestState, req: ChatRequest, bridge: Any, _checkpoin
     return {"sub_results": sub_results}
 
 
+def synthesizer_node(state: OrchestState, req: ChatRequest) -> dict[str, Any]:
+    """把各子任务结果合成为一份面向用户的完整统一结论（LLM 生成）。"""
+    sub_lines = []
+    for sub in state.get("plan", []):
+        res = state.get("sub_results", {}).get(sub["id"], "")
+        sub_lines.append(f"### {sub['title']}\n{res or '（执行失败，无结果）'}")
+    summary = _llm_text(
+        req,
+        "你是交付总结者。根据总体任务与各子任务的执行结果，为用户写一份"
+        "完整、连贯的最终结论（markdown）：直接回答总体任务，整合各子任务"
+        "的关键产出，不要逐个罗列子任务标题，不要提及执行过程，只给结论与"
+        "用户需要的完整内容。",
+        f"总体任务：{state.get('task', '')}\n\n各子任务结果：\n"
+        + "\n\n".join(sub_lines),
+    )
+    final = summary.strip()
+    if not final:
+        # 总结失败兜底：退回机械拼接，保证用户总能拿到内容。
+        final = _compose_answer(state)
+    return {"final_answer": final}
+
+
 def reviewer_node(state: OrchestState, req: ChatRequest) -> dict[str, Any]:
-    """LLM 自评：pass 交付；fail 转 replanner。gaps 同时记录失败子任务。"""
+    """LLM 自评：pass 交付；fail 转 replanner。gaps 同时记录失败子任务。
+
+    喂完整子任务结果（此前截 400 字导致验收员永远无法核验清单完整性，
+    误判 gaps 触发无意义重规划循环）。
+    """
     sub_lines = []
     for sub in state.get("plan", []):
         res = state.get("sub_results", {}).get(sub["id"], "")
         failed = not res.strip()
         sub_lines.append(
-            f"[{sub['id']}] {sub['title']}：{'（执行失败）' if failed else res[:400]}"
+            f"[{sub['id']}] {sub['title']}：{'（执行失败）' if failed else res}"
         )
     rounds_left = MAX_REPLAN_ROUNDS - int(state.get("replan_rounds") or 0)
     verdict = _llm_json(
         req,
         "你是验收员。对照总体任务与各子任务结果，判断任务是否已按要求完成。"
         '只输出 JSON：{"pass": true|false, "gaps": ["未达成或偏差点"]}。'
-        "pass=false 时 gaps 必须具体、可执行（指出缺什么/错什么），不要泛泛而谈。",
+        "pass=false 时 gaps 必须具体、可执行（指出缺什么/错什么），不要泛泛而谈。"
+        "子任务结果会全文提供：只要结果内容确实满足要求（如清单数量、完整性达标），"
+        "即使呈现风格与你的偏好不同，也应判 pass；不要凭猜测质疑未展示的内容。",
         f"总体任务：{state.get('task', '')}\n\n各子任务结果：\n" + "\n".join(sub_lines),
     )
     passed = bool(isinstance(verdict, dict) and verdict.get("pass") is True)
@@ -254,7 +317,7 @@ def replanner_node(state: OrchestState, req: ChatRequest) -> dict[str, Any]:
     """增量重规划：保留已完成结果，针对 gaps 追加/修正子任务。"""
     rounds = int(state.get("replan_rounds") or 0) + 1
     done_lines = [
-        f"[{s['id']}] {s['title']} → {(state.get('sub_results', {}) or {}).get(s['id'], '')[:200]}"
+        f"[{s['id']}] {s['title']} → {(state.get('sub_results', {}) or {}).get(s['id'], '')}"
         for s in state.get("plan", [])
         if state.get("sub_results", {}).get(s["id"], "").strip()
     ]
@@ -287,7 +350,7 @@ def replanner_node(state: OrchestState, req: ChatRequest) -> dict[str, Any]:
 
 
 def deliver_node(state: OrchestState) -> dict[str, Any]:
-    """交付：验收 pass（或 react 直达无验收）正常交付；到顶诚实交付差距报告。"""
+    """交付：synthesizer 已产出统一结论；到顶未验收通过时附差距报告。"""
     review = state.get("review") or {}
     if review.get("pass") or state.get("mode") == "react":
         final = state.get("final_answer") or _compose_answer(state)
@@ -320,14 +383,35 @@ def run_orchestration(req: ChatRequest, bridge: Any, checkpointer: Any) -> str:
 
     内层子任务的 token/tool 事件由 run_streaming 直接发射（同 req.id），
     外层节点事件（router/plan/review）在各节点内发射。
+
+    持久化分工：外层图不挂 checkpointer（它只有 OrchestState 编排字段，
+    无人跨请求读取，挂上只会堆无用 checkpoint 并复用 thread 污染历史）；
+    对话历史由内层 deepagent 挂 checkpointer 写入 messages 通道。
     """
+    # 持久会话才有对话存储需求；thread_id 由 build_agent 内部按 req.task_id 设定。
+    conversation_checkpointer = checkpointer if req.task_id is not None else None
+
     g = StateGraph(OrchestState)
     g.add_node("router", lambda state: router_node(cast(OrchestState, state), req))
-    g.add_node("planner", lambda state: planner_node(cast(OrchestState, state), req, bridge))
+    g.add_node(
+        "planner",
+        lambda state: planner_node(
+            cast(OrchestState, state), req, bridge, conversation_checkpointer
+        ),
+    )
     g.add_node("executor", lambda state: executor_node(cast(OrchestState, state), req, bridge, checkpointer))
+    g.add_node(
+        "synthesizer",
+        lambda state: synthesizer_node(cast(OrchestState, state), req),
+    )
     g.add_node("reviewer", lambda state: reviewer_node(cast(OrchestState, state), req))
     g.add_node("replanner", lambda state: replanner_node(cast(OrchestState, state), req))
-    g.add_node("react_direct", lambda state: _react_direct_node(cast(OrchestState, state), req, bridge))
+    g.add_node(
+        "react_direct",
+        lambda state: _react_direct_node(
+            cast(OrchestState, state), req, bridge, conversation_checkpointer
+        ),
+    )
     g.add_node("deliver", deliver_node)
 
     g.add_edge(START, "router")
@@ -340,7 +424,8 @@ def run_orchestration(req: ChatRequest, bridge: Any, checkpointer: Any) -> str:
         "planner",
         lambda s: "deliver" if not s.get("plan") else "executor",
     )
-    g.add_edge("executor", "reviewer")
+    g.add_edge("executor", "synthesizer")
+    g.add_edge("synthesizer", "reviewer")
     g.add_conditional_edges(
         "reviewer",
         lambda s: "deliver" if (s.get("review") or {}).get("pass") else "replanner",
@@ -353,7 +438,7 @@ def run_orchestration(req: ChatRequest, bridge: Any, checkpointer: Any) -> str:
     g.add_edge("react_direct", "deliver")
     g.add_edge("deliver", END)
 
-    app = g.compile(checkpointer=checkpointer if req.task_id is not None else None)
+    app = g.compile(checkpointer=None)
     config: RunnableConfig = {"recursion_limit": 50}
     if req.task_id is not None:
         config["configurable"] = {"thread_id": str(req.task_id)}
@@ -369,7 +454,34 @@ def run_orchestration(req: ChatRequest, bridge: Any, checkpointer: Any) -> str:
         for _node, update in chunk.items():
             if isinstance(update, dict) and update.get("final_answer"):
                 final_answer = str(update["final_answer"])
+
+    # plan 模式序列化：中间消息不落库（子任务不挂 checkpointer），只把
+    # 「本轮用户消息 + 最终统一结论」append 进主 thread 的 messages 通道，
+    # 与 react 模式（内层 deepagent 落库）在 task.messages 回放中形态一致。
+    if req.task_id is not None and conversation_checkpointer is not None and final_answer:
+        _persist_exchange(conversation_checkpointer, str(req.task_id), req, final_answer)
     return final_answer
+
+
+def _persist_exchange(checkpointer: Any, thread_id: str, req: ChatRequest, answer: str) -> None:
+    """把本轮「用户消息 → 最终回答」写进主 thread 的 messages 通道。"""
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    g = StateGraph(MessagesState)
+    g.add_node("w", lambda state: {
+        "messages": [
+            HumanMessage(content=_first_user_text(req)),
+            AIMessage(content=answer),
+        ]
+    })
+    g.add_edge(START, "w")
+    g.add_edge("w", END)
+    app = g.compile(checkpointer=checkpointer)
+    app.invoke(
+        {"messages": []},
+        config={"configurable": {"thread_id": thread_id}},
+    )
 
 
 def _first_user_text(req: ChatRequest) -> str:
@@ -379,9 +491,18 @@ def _first_user_text(req: ChatRequest) -> str:
     return ""
 
 
-def _react_direct_node(_state: OrchestState, req: ChatRequest, bridge: Any) -> dict[str, Any]:
-    """react 模式：单任务直接跑现有 deepagent，结果进 final_answer。"""
-    agent, warnings = build_agent(req, bridge, checkpointer=None)
+def _react_direct_node(
+    _state: OrchestState, req: ChatRequest, bridge: Any, checkpointer: Any = None
+) -> dict[str, Any]:
+    """react 模式：单任务直接跑现有 deepagent，结果进 final_answer。
+
+    checkpointer 必须挂到内层 deepagent：对话消息（messages 通道）由它写入，
+    外层图只有 OrchestState 字段，存不下对话历史。
+    """
+    agent, warnings = build_agent(req, bridge, checkpointer=checkpointer)
     answer = run_streaming(agent, req, warnings)
-    event_plan_progress(req.id, "main", "done", (answer or "")[:200])
+    # react 直连不是子任务：回答全文只经 done 事件发一次。此前把回答塞进
+    # plan_progress 的 result_summary，GUI 会把它当 Info 行再显示一遍，
+    # 造成同一条回答出现两次。
+    event_plan_progress(req.id, "main", "done", "")
     return {"final_answer": answer or ""}

@@ -9,6 +9,9 @@ dependencies = [
     "langgraph-checkpoint-sqlite>=2.0",
     "langchain-openai>=0.3",
     "langchain-mcp-adapters>=0.1",
+    "tavily-python>=0.5",
+    "httpx>=0.27",
+    "markdownify>=0.13",
 ]
 
 [build-system]

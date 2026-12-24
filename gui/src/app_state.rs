@@ -156,9 +156,20 @@ impl AppState {
         let result = crate::agent_session::with_service(|svc| {
             let tasks = storage_client::task_list(svc)?;
             let mut out = Vec::new();
+            let mut failed: Vec<String> = Vec::new();
             for t in tasks {
-                let messages = storage_client::task_messages(svc, t.id)?;
-                out.push((t, messages));
+                // 逐任务降级：单个任务消息读取失败只丢它自己的历史，
+                // 不让整个任务列表归零（原先用 ? 会连坐清空所有任务）。
+                match storage_client::task_messages(svc, t.id) {
+                    Ok(messages) => out.push((t, messages)),
+                    Err(e) => {
+                        failed.push(format!("任务 {}：{e:#}", t.id));
+                        out.push((t, Vec::new()));
+                    }
+                }
+            }
+            if !failed.is_empty() {
+                eprintln!("[harness] 部分任务历史读取失败：{}", failed.join("；"));
             }
             Ok(out)
         });
@@ -521,11 +532,21 @@ impl AppState {
                     _ => ChatMessage::Info(text),
                 };
                 if matches!(role.as_str(), "assistant" | "error") {
-                    // done：固化回答替换流半成品；error 保留半成品只追加错误行。
-                    if role == "assistant"
-                        && matches!(task.messages.last(), Some(ChatMessage::Assistant(_)))
-                    {
-                        task.messages.pop();
+                    if role == "assistant" {
+                        // 固化前移除本轮流式半成品：从尾部回溯（可跳过 Info
+                        // 过程行，不越过 User 边界），只删最近一条 Assistant。
+                        // 只看最后一条会在「半成品 + Info 行」形态下漏删，
+                        // 导致同一条回答显示两次。
+                        if let Some(idx) = task.messages.iter().rposition(|m| {
+                            matches!(m, ChatMessage::Assistant(_))
+                        }) {
+                            let only_info_after = task.messages[idx + 1..]
+                                .iter()
+                                .all(|m| matches!(m, ChatMessage::Info(_)));
+                            if only_info_after {
+                                task.messages.remove(idx);
+                            }
+                        }
                     }
                     // 运行态结束、活动流水清空。
                     task.running = false;
@@ -681,6 +702,37 @@ pub(crate) mod tests {
         assert!(out.contains("尚未配置大模型"), "输出应含执行结果，实际：{out}");
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn poll_agent_dedupes_streaming_draft_with_info_in_between() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = isolate();
+        let mut s = AppState::new();
+        s.new_task();
+        s.active_task = Some(1);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        // 复现真实序列：流式半成品 → Info 过程行（回答被塞进 plan_progress
+        // 的历史形态）→ done 固化。半成品应被移除，只留固化的一条。
+        tx.send((1, "stream".to_string(), "你好！我是助手".to_string())).unwrap();
+        tx.send((1, "info".to_string(), "✓ 子任务 main 完成：你好！我是助手".to_string())).unwrap();
+        tx.send((1, "assistant".to_string(), "你好！我是助手".to_string())).unwrap();
+        s.agent_answers = Some(rx);
+        s.poll_agent();
+        s.poll_agent();
+        s.poll_agent();
+
+        let assistant_count = s.tasks[0]
+            .messages
+            .iter()
+            .filter(|m| matches!(m, ChatMessage::Assistant(t) if t == "你好！我是助手"))
+            .count();
+        assert_eq!(assistant_count, 1, "回答只应显示一次：{:#?}", s.tasks[0].messages);
+        // Info 行保留（过程记录），User 边界之前的内容不受影响。
+        assert!(s.tasks[0].messages.iter().any(
+            |m| matches!(m, ChatMessage::Info(t) if t.contains("子任务 main 完成"))
+        ));
     }
 
     #[test]
