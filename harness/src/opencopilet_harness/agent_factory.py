@@ -11,6 +11,7 @@ import os
 from typing import Any
 
 from .confirm import ConfirmBridge, DangerousToolConfirmMiddleware
+from .cancellation import check_cancelled
 from .events import (
     args_summary,
     event_info,
@@ -81,6 +82,9 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
         # 子任务要产出完整清单/长文档；不设上限时兼容端点的默认输出额度
         # 会在中途切断（表现为"仅包含 1 个景点/1 项美食"式截断）。
         max_tokens=8192,
+        # 单次 LLM 请求超时：防慢端点/挂死的请求阻塞整轮（取消检查只在
+        # 事件边界生效，请求必须自己能超时返回）。
+        timeout=max(30, int(req.stop.timeout_sec)),
     )
 
     mcp_tools, mcp_warnings = _build_mcp_tools(req.mcp_servers)
@@ -220,11 +224,15 @@ def run_streaming(
             seen_message_ids.add(str(mid))
         return True
 
+    # 流启动前先查一次：取消先于执行到达时不发 LLM 请求（白跑一次调用）。
+    check_cancelled(req.id)
     for mode, chunk in agent.stream(
         initial,
         config=config,
         stream_mode=["messages", "updates"],
     ):
+        # 用户停止：在流 chunk 边界协作式中止（TurnCancelled 静默上抛）。
+        check_cancelled(req.id)
         if mode == "messages":
             msg, _meta = chunk
             cls = type(msg).__name__

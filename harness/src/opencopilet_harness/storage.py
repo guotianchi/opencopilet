@@ -37,8 +37,15 @@ class Storage:
             " id INTEGER PRIMARY KEY,"
             " title TEXT NOT NULL,"
             " created_at INTEGER NOT NULL,"
-            " model_name TEXT)"
+            " model_name TEXT,"
+            " execution_mode TEXT NOT NULL DEFAULT 'auto')"
         )
+        # 已有库平滑迁移：缺列则补，旧任务默认「自动」。
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "execution_mode" not in cols:
+            self._conn.execute(
+                "ALTER TABLE tasks ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'auto'"
+            )
         self._conn.commit()
         self._lock = threading.Lock()
         self.checkpointer = SqliteSaver(self._conn)
@@ -50,38 +57,74 @@ class Storage:
             row = self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM tasks").fetchone()
             return int(row[0]) + 1
 
-    def create_task(self, title: str, model_name: str | None = None) -> dict[str, Any]:
+    def create_task(
+        self, title: str, model_name: str | None = None, execution_mode: str = "auto"
+    ) -> dict[str, Any]:
         task_id = self.next_task_id()
+        now = int(time.time())
         with self._lock, self._conn:
             self._conn.execute(
-                "INSERT INTO tasks (id, title, created_at, model_name) VALUES (?, ?, ?, ?)",
-                (task_id, title, int(time.time()), model_name),
+                "INSERT INTO tasks (id, title, created_at, model_name, execution_mode)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (task_id, title, now, model_name, execution_mode),
             )
-        return {"id": task_id, "title": title, "created_at": int(time.time()), "model_name": model_name}
+        return {
+            "id": task_id,
+            "title": title,
+            "created_at": now,
+            "model_name": model_name,
+            "execution_mode": execution_mode,
+        }
 
     def list_tasks(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, title, created_at, model_name FROM tasks ORDER BY id ASC"
+                "SELECT id, title, created_at, model_name, execution_mode"
+                " FROM tasks ORDER BY id ASC"
             ).fetchall()
         return [
-            {"id": r[0], "title": r[1], "created_at": r[2], "model_name": r[3]}
+            {
+                "id": r[0],
+                "title": r[1],
+                "created_at": r[2],
+                "model_name": r[3],
+                "execution_mode": r[4],
+            }
             for r in rows
         ]
 
     def get_task(self, task_id: int) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, title, created_at, model_name FROM tasks WHERE id = ?", (task_id,)
+                "SELECT id, title, created_at, model_name, execution_mode"
+                " FROM tasks WHERE id = ?",
+                (task_id,),
             ).fetchone()
         if row is None:
             return None
-        return {"id": row[0], "title": row[1], "created_at": row[2], "model_name": row[3]}
+        return {
+            "id": row[0],
+            "title": row[1],
+            "created_at": row[2],
+            "model_name": row[3],
+            "execution_mode": row[4],
+        }
 
     def set_model(self, task_id: int, model_name: str | None) -> bool:
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE tasks SET model_name = ? WHERE id = ?", (model_name, task_id)
+            )
+        return cur.rowcount > 0
+
+    def set_mode(self, task_id: int, execution_mode: str) -> bool:
+        from .orchestrator import EXECUTION_MODES
+
+        if execution_mode not in EXECUTION_MODES:
+            return False
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE tasks SET execution_mode = ? WHERE id = ?", (execution_mode, task_id)
             )
         return cur.rowcount > 0
 

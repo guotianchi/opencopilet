@@ -6,6 +6,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -13,11 +14,24 @@ use anyhow::{Context, Result};
 use super::protocol::{parse_event_line, ChatRequest, HarnessEvent};
 use super::subprocess::{ensure_venv, harness_dir};
 
+/// 单次事件读取的结果（带超时的轮询）。
+#[derive(Debug)]
+pub enum EventPoll {
+    /// 超时窗口内收到结果：`Ok(Some(ev))` 事件 / `Ok(None)` 服务退出（EOF）/ `Err` IO 或解析错误。
+    Event(Result<Option<HarnessEvent>>),
+    /// 超时窗口内无事件（调用方可回头检查取消标志等）。
+    Timeout,
+}
+
+/// 事件通道负载（读线程 → 调用方）。
+type EventItem = Result<Option<HarnessEvent>>;
+
 /// 常驻服务。
 pub struct HarnessService {
     child: Child,
     stdin: std::process::ChildStdin,
-    stdout: BufReader<std::process::ChildStdout>,
+    /// 事件接收端（后台读线程逐行解析 stdout 后投递；Drop 时读线程随之退出）。
+    event_rx: Receiver<EventItem>,
     /// 连续重启退避状态（期 3 简化：由调用方决定重启，本结构只负责单实例）。
     pub restart_backoff: Duration,
 }
@@ -42,10 +56,35 @@ impl HarnessService {
             })?;
         let stdin = child.stdin.take().context("缺少服务 stdin")?;
         let stdout = child.stdout.take().context("缺少服务 stdout")?;
+        // stdout 专用读线程：read_line 阻塞在独立线程，调用方经带超时的
+        // channel 轮询事件，等待期间可以回头检查取消标志（停止按钮）。
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<EventItem>();
+        std::thread::Builder::new()
+            .name("harness-event-reader".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break, // EOF：服务退出
+                        Ok(_) => {
+                            let item = parse_event_line(line.trim()).map(Some);
+                            if event_tx.send(item).is_err() {
+                                break; // 接收端已丢弃
+                            }
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(Err(anyhow::Error::new(e).context("读取服务输出失败")));
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("启动事件读线程失败")?;
         Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            event_rx,
             restart_backoff: Duration::from_secs(1),
         })
     }
@@ -58,14 +97,22 @@ impl HarnessService {
         Ok(())
     }
 
-    /// 读取下一个事件行；EOF 返回 None。
+    /// 读取下一个事件行；EOF 返回 None（阻塞语义，兼容既有调用方）。
     pub fn next_event(&mut self) -> Result<Option<HarnessEvent>> {
-        let mut line = String::new();
-        let n = self.stdout.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None);
+        self.event_rx
+            .recv()
+            .unwrap_or_else(|_| Ok(None)) // 所有发送端已退出 = 服务 EOF
+    }
+
+    /// 带超时读取一个事件：`Event(..)` 收到结果，`Timeout` 窗口内无事件。
+    ///
+    /// GUI 会话线程用它实现「等待事件 + 周期性检查取消标志」。
+    pub fn poll_event(&mut self, timeout: Duration) -> EventPoll {
+        match self.event_rx.recv_timeout(timeout) {
+            Ok(item) => EventPoll::Event(item),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => EventPoll::Timeout,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => EventPoll::Event(Ok(None)),
         }
-        Ok(Some(parse_event_line(line.trim())?))
     }
 
     /// 发送管理动作并等待对应 result 事件（跳过过程事件与其它请求的事件）。
@@ -73,18 +120,23 @@ impl HarnessService {
         self.send(&req)?;
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if std::time::Instant::now() > deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
                 anyhow::bail!("管理动作超时（{timeout:?}）");
             }
-            match self.next_event()? {
-                Some(ev) if ev.kind == "result" || ev.kind == "error" => {
-                    if ev.id == req.id {
-                        return Ok(ev);
+            match self.poll_event(remaining) {
+                EventPoll::Event(item) => match item? {
+                    Some(ev) if ev.kind == "result" || ev.kind == "error" => {
+                        if ev.id == req.id {
+                            return Ok(ev);
+                        }
+                        continue; // 其它请求的事件
                     }
-                    continue; // 其它请求的事件
-                }
-                Some(_) => continue,
-                None => anyhow::bail!("Harness 服务意外退出"),
+                    Some(_) => continue,
+                    None => anyhow::bail!("Harness 服务意外退出"),
+                },
+                // 窗口内无事件：循环顶部按 deadline 重新计算剩余时间。
+                EventPoll::Timeout => {}
             }
         }
     }
@@ -108,6 +160,20 @@ impl HarnessService {
             "allow": allow,
         });
         writeln!(self.stdin, "{line}").context("写入确认回传失败（服务可能已退出）")?;
+        self.stdin.flush().context("刷新服务 stdin 失败")?;
+        Ok(())
+    }
+
+    /// 发送取消指令（cancel 行）：请求 Python 侧中止指定请求的执行流。
+    ///
+    /// Python 侧在事件循环边界协作式响应：置取消标志，执行线程在下一个
+    /// stream chunk 边界抛出中止异常，静默退出（不发 done/error）。
+    pub fn send_cancel(&mut self, req_id: &str) -> Result<()> {
+        let line = serde_json::json!({
+            "type": "cancel",
+            "id": req_id,
+        });
+        writeln!(self.stdin, "{line}").context("写入取消指令失败（服务可能已退出）")?;
         self.stdin.flush().context("刷新服务 stdin 失败")?;
         Ok(())
     }

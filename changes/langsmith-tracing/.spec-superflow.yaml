@@ -1,0 +1,67 @@
+# .spec-superflow.yaml — lightweight state machine
+# Progress and legacy approvals. Recover missing evidence; never infer approval from artifact existence.
+
+# === Core state ===
+state: closing
+workflow: quick
+workflow_variant: direct
+completion_outcome: verified
+completion_reason: null
+revision: null
+
+# === Hashes (fast staleness detection) ===
+artifacts_hash: null
+contract_hash: null
+
+# === Execution progress ===
+execution_mode: null
+execution_plan_hash: null
+execution_plan_revision: null
+batches_completed: 0
+test_result: pass: cargo test -p opencopilet-common -p opencopilet-gui
+spec_merged: false
+spec_publication_receipt: null
+
+# === Review anchor (recorded on the first entry into executing) ===
+review_base: 478f66f76f01d640be69c4750adbf34c033db67e
+target_branch: main
+
+# === Metadata ===
+change_name: langsmith-tracing
+last_transition: 2026-12-24T05:55:36.977Z
+last_transition_from: null
+last_transition_to: null
+
+# === Decision points ===
+dp_0_result: null
+dp_0_timestamp: null
+dp_0_decisions: null
+dp_0_confirmed: null
+dp_1_result: null
+dp_1_timestamp: null
+dp_1_decisions: null
+dp_1_confirmed: null
+dp_2_result: null
+dp_2_timestamp: null
+dp_2_decisions: null
+dp_2_confirmed: null
+dp_3_result: null
+dp_3_timestamp: null
+dp_3_decisions: null
+dp_3_confirmed: null
+dp_4_result: null
+dp_4_timestamp: null
+dp_4_decisions: null
+dp_4_confirmed: null
+dp_5_result: null
+dp_5_timestamp: null
+dp_5_decisions: null
+dp_5_confirmed: null
+dp_6_result: null
+dp_6_timestamp: null
+dp_6_decisions: null
+dp_6_confirmed: null
+dp_7_result: null
+dp_7_timestamp: null
+dp_7_decisions: null
+dp_7_confirmed: null

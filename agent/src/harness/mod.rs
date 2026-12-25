@@ -13,7 +13,7 @@ pub use protocol::{
     parse_event_line, ChatMessage, ChatRequest, HarnessEvent, McpServerSpec, ModelSpec,
     StopConditions,
 };
-pub use service::HarnessService;
+pub use service::{EventPoll, HarnessService};
 pub use storage_client::{task_create, task_delete, task_list, task_messages, task_set_model,
     TaskInfo, TaskMessage};
 pub use subprocess::{harness_dir, HarnessSubprocess};

@@ -1,4 +1,4 @@
-import sys, io, json
+import sys, io, json, sqlite3
 sys.path.insert(0, "src")
 from unittest.mock import patch
 from opencopilet_harness import orchestrator as orch
@@ -93,4 +93,76 @@ pc = [e for e in captured_events if e["type"]=="plan_created"][0]
 assert pc["plan"] == [], pc
 assert answer == "子任务完成输出"
 print("PASS 用例4: planner 失败兜底单任务直出（react 等价）")
+
+# ---------- 用例 5：执行模式 fast 在 router 内短路，不调 LLM 直入 react_direct ----------
+captured_events.clear()
+def forbidden_llm(*args, **kwargs):
+    raise AssertionError("fast 模式不应调用 router / planner 的 _llm_json")
+with patch.object(orch_events, "emit", fake_emit), patch.object(orch, "_llm_json", side_effect=forbidden_llm), \
+     patch.object(orch, "build_agent", return_value=(FakeAgent(), [])):
+    req = make_req()
+    req.execution_mode = "fast"
+    answer = orch.run_orchestration(req, bridge=None, checkpointer=None)
+assert answer == "子任务完成输出", answer
+rds = [e for e in captured_events if e["type"] == "router_decision"]
+assert len(rds) == 1 and rds[0]["mode"] == "react" and "快速" in rds[0]["reason"], rds
+assert not any(e["type"] == "plan_created" for e in captured_events), captured_events
+print("PASS 用例5: fast 在 router 内短路（零 LLM）直入 react_direct")
+
+# ---------- 用例 6：执行模式 extreme 在 router 内短路，直入 planner ----------
+captured_events.clear()
+script = [
+    {"plan": [{"id": "s1", "title": "查", "description": "查资料", "depends_on": []}]},
+    {"pass": True, "gaps": []},
+]
+with patch.object(orch_events, "emit", fake_emit), patch.object(orch, "_llm_json", side_effect=script), \
+     patch.object(orch, "build_agent", return_value=(FakeAgent(), [])):
+    req = make_req()
+    req.execution_mode = "extreme"
+    answer = orch.run_orchestration(req, bridge=None, checkpointer=None)
+rds = [e for e in captured_events if e["type"] == "router_decision"]
+assert len(rds) == 1 and rds[0]["mode"] == "plan" and "极致" in rds[0]["reason"], rds
+assert any(e["type"] == "plan_created" for e in captured_events), captured_events
+assert answer and "查" in answer, answer
+print("PASS 用例6: extreme 在 router 内短路直入 planner 并完成验收")
+
+# ---------- 用例 7：协议缺省值 / 序列化往返 ----------
+from opencopilet_harness.protocol import decode_line, encode_event
+legacy = decode_line(json.dumps({"type": "request", "id": "m0", "action": "task.create"}, ensure_ascii=False))
+assert legacy.execution_mode == "auto", legacy
+for mode in ("fast", "auto", "extreme"):
+    req = decode_line(json.dumps({
+        "type": "request", "id": "r1", "action": "chat", "execution_mode": mode,
+        "model": {"name": "m", "base_url": "http://x", "api_key": "k"},
+    }, ensure_ascii=False))
+    assert req.execution_mode == mode
+print("PASS 用例7: 协议 execution_mode 缺省 auto 与三模式解析")
+
+# ---------- 用例 8：storage 旧库迁移与 task.set_mode ----------
+import os, tempfile
+from opencopilet_harness.storage import Storage
+from opencopilet_harness.__main__ import _handle_manage
+with tempfile.TemporaryDirectory() as tmp:
+    db = os.path.join(tmp, "sessions.db")
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL, model_name TEXT)")
+    conn.execute("INSERT INTO tasks (id, title, created_at, model_name) VALUES (1, '旧任务', 0, NULL)")
+    conn.commit()
+    conn.close()
+    st = Storage(db)
+    assert st.get_task(1)["execution_mode"] == "auto", st.get_task(1)
+    created = st.create_task("新任务", None, "extreme")
+    assert created["execution_mode"] == "extreme", created
+    assert st.set_mode(1, "fast") is True
+    assert st.set_mode(1, "bogus") is False
+    assert st.get_task(1)["execution_mode"] == "fast"
+    manage_req = decode_line(json.dumps({
+        "type": "request", "id": "m1", "action": "task.set_mode",
+        "payload": {"id": 1, "execution_mode": "extreme"},
+    }, ensure_ascii=False))
+    res = json.loads(encode_event(json.loads(_handle_manage(manage_req, st))))
+    assert res["ok"] is True and res["data"]["updated"] is True, res
+    assert st.get_task(1)["execution_mode"] == "extreme"
+    st._conn.close()
+print("PASS 用例8: 旧库迁移、set_mode 校验与 task.set_mode 管理动作")
 print("ALL ORCHESTRATOR TESTS PASSED")

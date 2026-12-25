@@ -18,6 +18,7 @@ from langgraph.graph import END, START, StateGraph
 from typing_extensions import TypedDict
 
 from .agent_factory import build_agent, run_streaming
+from .cancellation import check_cancelled
 from .events import (
     event_plan_created,
     event_plan_progress,
@@ -25,6 +26,9 @@ from .events import (
     event_router_decision,
 )
 from .protocol import ChatRequest, ChatMessage
+
+# 执行模式：auto=router 判定；fast=跳过 router 直入 react_direct；extreme=跳过 router 直入 planner
+EXECUTION_MODES = frozenset({"fast", "auto", "extreme"})
 
 # 重规划安全阀：验收失败最多重规划次数
 MAX_REPLAN_ROUNDS = 2
@@ -74,6 +78,7 @@ def _llm_text(req: ChatRequest, system: str, user: str) -> str:
             streaming=False,
             temperature=0.3,
             max_tokens=8192,  # 长清单/长方案场景防模型侧截断
+            timeout=max(30, int(req.stop.timeout_sec)),  # 防端点 hang 死整轮
         )
         resp = llm.invoke([
             SystemMessage(content=system),
@@ -101,6 +106,7 @@ def _llm_json(req: ChatRequest, system: str, user: str) -> dict[str, Any] | None
         api_key=SecretStr(req.model.api_key),
         streaming=False,
         temperature=0,
+        timeout=max(30, int(req.stop.timeout_sec)),  # 防端点 hang 死整轮
     )
     for _ in range(_STRUCT_MAX_ATTEMPTS):
         try:
@@ -143,7 +149,20 @@ def _subtask_req(req: ChatRequest, task_text: str) -> ChatRequest:
 
 
 def router_node(state: OrchestState, req: ChatRequest) -> dict[str, Any]:
-    """LLM 判定 plan/react；解析失败兜底 react（宁可少规划不可不干活）。"""
+    """判定 plan/react；解析失败兜底 react（宁可少规划不可不干活）。
+
+    用户显式选择了执行模式（fast / extreme）时直接短路返回对应 mode，
+    不调用 LLM；图结构保持恒定（START → router），模式只影响节点内输出。
+    """
+    if req.execution_mode == "fast":
+        mode, reason = "react", "用户选择「快速」，跳过路由"
+        event_router_decision(req.id, mode, reason)
+        return {"mode": mode, "router_reason": reason}
+    if req.execution_mode == "extreme":
+        mode, reason = "plan", "用户选择「极致」，跳过路由"
+        event_router_decision(req.id, mode, reason)
+        return {"mode": mode, "router_reason": reason}
+
     decision = _llm_json(
         req,
         "你是任务路由器。判断用户任务是简单任务还是复杂任务。"
@@ -239,6 +258,8 @@ def executor_node(state: OrchestState, req: ChatRequest, bridge: Any, _checkpoin
     """
     sub_results: dict[str, str] = dict(state.get("sub_results") or {})
     for sub in state.get("plan", []):
+        # 子任务边界响应停止：抛 TurnCancelled 静默中止本轮（子任务不落库）。
+        check_cancelled(req.id)
         event_plan_progress(req.id, sub["id"], "running", "")
         sub_req = _subtask_req(req, _summarize_context(state, sub))
         try:
@@ -414,6 +435,8 @@ def run_orchestration(req: ChatRequest, bridge: Any, checkpointer: Any) -> str:
     )
     g.add_node("deliver", deliver_node)
 
+    # 图结构恒定：入口边永远是 START → router；执行模式（fast / extreme）
+    # 由 router_node 短路产出对应 mode，不改变图拓扑。
     g.add_edge(START, "router")
     g.add_conditional_edges(
         "router",
@@ -438,6 +461,9 @@ def run_orchestration(req: ChatRequest, bridge: Any, checkpointer: Any) -> str:
     g.add_edge("react_direct", "deliver")
     g.add_edge("deliver", END)
 
+    # 流启动前先查一次：取消先于执行到达时不装配图（纯内存操作，开销极小，
+    # 与 run_streaming 的检查点语义保持一致）。
+    check_cancelled(req.id)
     app = g.compile(checkpointer=None)
     config: RunnableConfig = {"recursion_limit": 50}
     if req.task_id is not None:
@@ -449,6 +475,8 @@ def run_orchestration(req: ChatRequest, bridge: Any, checkpointer: Any) -> str:
         config=config,
         stream_mode=["updates"],
     ):
+        # 用户停止：外层图节点边界协作式中止（TurnCancelled 静默上抛）。
+        check_cancelled(req.id)
         if not isinstance(chunk, dict):
             continue
         for _node, update in chunk.items():

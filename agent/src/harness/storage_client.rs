@@ -21,6 +21,8 @@ pub struct TaskInfo {
     pub created_at: i64,
     #[serde(default)]
     pub model_name: Option<String>,
+    #[serde(default)]
+    pub execution_mode: String,
 }
 
 /// 一条持久化消息（checkpointer 回放）。
@@ -78,6 +80,18 @@ pub fn task_set_model(svc: &mut HarnessService, id: u64, model_name: Option<&str
         format!("tsm-{}", now_millis()),
         "task.set_model",
         Some(serde_json::json!({ "id": id, "model_name": model_name })),
+    );
+    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+    let data = data_of(&ev)?;
+    Ok(data.get("updated").and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
+/// 设置任务执行模式（fast | auto | extreme）。
+pub fn task_set_mode(svc: &mut HarnessService, id: u64, execution_mode: &str) -> Result<bool> {
+    let req = ChatRequest::manage(
+        format!("tsmode-{}", now_millis()),
+        "task.set_mode",
+        Some(serde_json::json!({ "id": id, "execution_mode": execution_mode })),
     );
     let ev = svc.manage(req, MANAGE_TIMEOUT)?;
     let data = data_of(&ev)?;

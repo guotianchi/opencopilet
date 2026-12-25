@@ -54,6 +54,7 @@ class ChatRequest:
     action: str = "chat"
     payload: dict[str, Any] | None = None
     pinned_skills: list[str] = field(default_factory=list)
+    execution_mode: str = "auto"  # fast | auto | extreme
 
 
 def _parse_request(obj: dict[str, Any]) -> ChatRequest:
@@ -89,6 +90,7 @@ def _parse_request(obj: dict[str, Any]) -> ChatRequest:
         action=obj.get("action", "chat"),
         payload=obj.get("payload"),
         pinned_skills=list(obj.get("pinned_skills", [])),
+        execution_mode=obj.get("execution_mode", "auto"),
     )
 
 

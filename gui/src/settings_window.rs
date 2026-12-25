@@ -148,6 +148,8 @@ pub struct SettingsWindow {
     pub mcp_editor_dirty: bool,
     /// 技能列表缓存（打开窗口时扫描一次）。
     pub skills: Vec<SkillInfo>,
+    /// LangSmith API key 输入框（打开窗口时预填当前配置值）。
+    pub langsmith_key_input: Entity<InputState>,
     /// 操作结果提示。
     pub status: Option<String>,
 }
@@ -182,7 +184,26 @@ impl SettingsWindow {
             }
             // MCP 配置文件编辑器（进入 MCP 页时才填充内容）。
             let mcp_editor = cx.new(|cx| TextareaState::new(window, cx));
-            let view = cx.new(|cx| SettingsWindow::new(inputs, mcp_editor, window, cx));
+            // LangSmith key 输入框：预填当前配置值（明文，与模型 api_key 同待遇）。
+            let ls_initial = config::load()
+                .ok()
+                .and_then(|c| c.langsmith)
+                .map(|ls| ls.api_key)
+                .unwrap_or_default();
+            let langsmith_key_input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("lsv2_…（smith.langchain.com 创建）"));
+            if !ls_initial.is_empty() {
+                langsmith_key_input.update(cx, |input, cx| {
+                    input.set_value(
+                        gpui_component::input::InputContent::new(ls_initial),
+                        window,
+                        cx,
+                    );
+                });
+            }
+            let view = cx.new(|cx| {
+                SettingsWindow::new(inputs, mcp_editor, langsmith_key_input, window, cx)
+            });
             cx.new(|cx| gpui_component::Root::new(view, window, cx))
         })
         .detach();
@@ -191,6 +212,7 @@ impl SettingsWindow {
     fn new(
         inputs: Vec<Entity<InputState>>,
         mcp_editor: Entity<TextareaState>,
+        langsmith_key_input: Entity<InputState>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Self {
@@ -202,6 +224,7 @@ impl SettingsWindow {
             mcp_editor,
             mcp_editor_dirty: false,
             skills: scan_skills(),
+            langsmith_key_input,
             status: None,
         }
     }
@@ -779,18 +802,146 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// 工具配置页：联网搜索与技能两个独立小节，中间以分割线隔开。
+    /// 保存 LangSmith 追踪配置（开关沿用当前状态机不变；key 取输入框，trim）。
+    fn save_langsmith(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self
+            .langsmith_key_input
+            .read(cx)
+            .value()
+            .to_string()
+            .trim()
+            .to_string();
+        let result = config::load().and_then(|mut cfg| {
+            cfg.langsmith = Some(config::LangSmithConfig {
+                enabled,
+                api_key: key.clone(),
+            });
+            config::save(&cfg)
+        });
+        self.status = Some(match &result {
+            Ok(()) => {
+                if enabled && key.is_empty() {
+                    "已保存（key 为空，追踪不会生效）".to_string()
+                } else if enabled {
+                    "已启用 LangSmith 追踪，下一次对话生效".to_string()
+                } else {
+                    "已关闭 LangSmith 追踪".to_string()
+                }
+            }
+            Err(e) => format!("保存失败：{e:#}"),
+        });
+        if result.is_ok() {
+            // 更新输入框内容为 trim 后的值（保持显示与磁盘一致）。
+            self.langsmith_key_input.update(cx, |input, cx| {
+                input.set_value(
+                    gpui_component::input::InputContent::new(key.clone()),
+                    window,
+                    cx,
+                );
+            });
+        }
+        cx.notify();
+    }
+
+    /// LangSmith 追踪小节：开关 + key 输入框 + 保存按钮 + 获取指引。
+    ///
+    /// 两条保存路径都全量落盘（enabled + key 一起写）：
+    /// 点开关 = 切换 enabled 并保存；点「保存」= 按当前开关态保存 key。
+    fn render_langsmith_section(
+        &mut self,
+        cfg: &config::Config,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let ls = cfg.langsmith.clone().unwrap_or_default();
+        let enabled = ls.enabled;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_w(px(640.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().text_color(rgb(0x748ffc)).child("LangSmith 追踪"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x666680))
+                            .child("开启后每次对话上报 trace 到 smith.langchain.com（免费档 5k 条/月）；保存后下一次对话生效"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    // 开关行：切换 enabled 立即保存（带输入框当前 key）。
+                    .child(
+                        div()
+                            .id("langsmith-toggle")
+                            .rounded_md()
+                            .px_4()
+                            .py_2()
+                            .text_sm()
+                            .bg(if enabled { rgb(0x3b5bdb) } else { rgb(0x24243a) })
+                            .text_color(if enabled { rgb(0xffffff) } else { rgb(0xa0a0b8) })
+                            .hover(|h| h.bg(rgb(0x2c2c44)))
+                            .child(if enabled { "已启用（点击关闭）" } else { "已关闭（点击开启）" })
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.save_langsmith(!enabled, window, cx);
+                            })),
+                    )
+                    // key 行：输入框 + 独立保存按钮（保存 key 与当前开关态）。
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.langsmith_key_input)))
+                            .child(
+                                div()
+                                    .id("langsmith-save")
+                                    .rounded_md()
+                                    .px_4()
+                                    .py_2()
+                                    .bg(rgb(0x2f9e44))
+                                    .text_sm()
+                                    .text_color(rgb(0xffffff))
+                                    .hover(|h| h.bg(rgb(0x37b24d)))
+                                    .child("保存")
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        // 保存 key，开关态保持当前值不变。
+                                        this.save_langsmith(enabled, window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x55556a))
+                    .child("API key：在 smith.langchain.com → Settings → API Keys 创建（仅本地保存）"),
+            )
+            .into_any_element()
+    }
+
+    /// 工具配置页：联网搜索、LangSmith、技能三个独立小节，分割线隔开。
     fn render_skills_panel(
         &mut self,
         cfg: &config::Config,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let levels_row = self.render_web_search_levels(cfg, cx);
+        let langsmith_section = self.render_langsmith_section(cfg, window, cx);
         div()
             .flex()
             .flex_col()
             .gap_4()
-            // 小节一：联网搜索（自带标题，与技能列表无视觉耦合）。
+            // 小节一：联网搜索（自带标题，与下方小节无视觉耦合）。
             .child(
                 div()
                     .flex()
@@ -811,9 +962,13 @@ impl SettingsWindow {
                     )
                     .child(levels_row),
             )
-            // 分割线：两个小节之间。
+            // 分割线：联网搜索与 LangSmith 之间。
             .child(div().h(px(1.)).w_full().bg(rgb(0x2a2a3a)))
-            // 小节二：技能列表。
+            // 小节二：LangSmith 追踪。
+            .child(langsmith_section)
+            // 分割线：LangSmith 与技能之间。
+            .child(div().h(px(1.)).w_full().bg(rgb(0x2a2a3a)))
+            // 小节三：技能列表。
             .child(
                 div()
                     .flex()
@@ -909,7 +1064,7 @@ impl gpui::Render for SettingsWindow {
         let panel = match self.page {
             SettingsPage::Models => self.render_models_panel(&cfg, window, cx),
             SettingsPage::Mcp => self.render_mcp_panel(&cfg, window, cx),
-            SettingsPage::Skills => self.render_skills_panel(&cfg, cx),
+            SettingsPage::Skills => self.render_skills_panel(&cfg, window, cx),
         };
 
         let nav_models = nav_models

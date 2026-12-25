@@ -10,11 +10,11 @@ use std::sync::{Arc, mpsc::Sender};
 
 use anyhow::Context;
 use opencopilet_agent::harness::{
-    ChatMessage, ChatRequest, HarnessService, ModelSpec, StopConditions,
+    ChatMessage, ChatRequest, EventPoll, HarnessService, ModelSpec, StopConditions,
 };
 use opencopilet_common::config;
 
-use crate::app_state::ConfirmRequest;
+use crate::app_state::{ConfirmReply, ConfirmRequest};
 
 /// 发往界面的回传：(task_id, role, text)。
 ///
@@ -26,6 +26,8 @@ pub struct ChatRequest_ {
     pub text: String,
     /// 用户点名挂载的 skill（斜杠命令解析；空=模型自主渐进加载）。
     pub pinned_skills: Vec<String>,
+    /// 执行模式（fast | auto | extreme）；每轮随消息透传，不重建会话。
+    pub execution_mode: String,
     /// 本轮取消标志：停止按钮置 true 后，事件循环在下一个事件边界中断本轮。
     pub cancel: Arc<AtomicBool>,
 }
@@ -102,6 +104,8 @@ fn resolve_model(model_name: Option<&str>) -> Result<ModelSpec, String> {
 /// Agent 会话句柄：UI 侧持有，向后台线程发消息。
 pub struct AgentSession {
     pub chat_tx: Sender<ChatRequest_>,
+    /// spawn 时捕获的模型名快照（供模型切换比对）。
+    model_name: Option<String>,
     /// Drop 时 detach（channel 关闭自然结束线程）。
     _handle: std::thread::JoinHandle<()>,
 }
@@ -112,7 +116,14 @@ impl std::fmt::Debug for AgentSession {
     }
 }
 
+/// 后台会话线程的模型快照：会话线程捕获 spawn 时的模型名，
+/// 任务切换模型后需比对并重建会话（rebuild 语义由 AppState 侧实现）。
 impl AgentSession {
+    /// 会话线程绑定的模型名快照（供模型切换比对）。
+    pub fn model_name(&self) -> Option<&str> {
+        self.model_name.as_deref()
+    }
+
     /// 启动后台会话线程。
     ///
     /// * `answers`：回答回传通道（UI 每帧轮询）；role: "assistant" | "error" | "info"
@@ -127,7 +138,8 @@ impl AgentSession {
     ) -> anyhow::Result<Self> {
         // 服务可用性提前暴露：spawn 失败走现有「会话启动失败」Info 路径。
         ensure_service().map_err(anyhow::Error::msg)?;
-        let model_name = model_name.map(str::to_string);
+        let model_name_snapshot = model_name.map(str::to_string);
+        let model_name = model_name_snapshot.clone();
 
         let (chat_tx, chat_rx) = std::sync::mpsc::channel::<ChatRequest_>();
         let handle = std::thread::spawn(move || {
@@ -140,6 +152,7 @@ impl AgentSession {
                     task_id,
                     &req.text,
                     &req.pinned_skills,
+                    &req.execution_mode,
                     &req.cancel,
                 ) {
                     let _ = answers.send((task_id, "error".into(), format!("{e:#}")));
@@ -148,16 +161,24 @@ impl AgentSession {
         });
         Ok(Self {
             chat_tx,
+            model_name: model_name_snapshot,
             _handle: handle,
         })
     }
 
     /// 提问（UI 线程调用）。
-    pub fn ask(&self, text: String, pinned_skills: Vec<String>, cancel: Arc<AtomicBool>) -> bool {
+    pub fn ask(
+        &self,
+        text: String,
+        pinned_skills: Vec<String>,
+        execution_mode: String,
+        cancel: Arc<AtomicBool>,
+    ) -> bool {
         self.chat_tx
             .send(ChatRequest_ {
                 text,
                 pinned_skills,
+                execution_mode,
                 cancel,
             })
             .is_ok()
@@ -170,6 +191,89 @@ impl Drop for AgentSession {
     }
 }
 
+/// 判断错误是否为模型 API 类错误（配置错/额度/认证/超时等）。
+fn is_model_api_error(raw: &str) -> bool {
+    let markers = [
+        "Error code: 4",
+        "Error code: 5",
+        "APIConnection",
+        "APITimeout",
+        "RateLimit",
+        "Authentication",
+        "内网错误",
+        "内部错误",
+        "Connection error",
+        "timed out",
+        "connect error",
+        "SSL",
+        "404",
+        "429",
+        "401",
+        "403",
+        "500",
+        "502",
+        "503",
+    ];
+    markers.iter().any(|m| raw.contains(m))
+}
+
+/// 把 harness 的原始报错展开成用户可读的模型诊断：
+/// 模型不可用/配置错误时给出「哪个模型、什么原因、怎么办（含可切换模型列表）」。
+/// 非 API 类错误原样返回，不添加噪音。
+fn model_error_hint(raw: &str, model: &ModelSpec) -> String {
+    if !is_model_api_error(raw) {
+        return raw.to_string();
+    }
+    // 从报错提取原因分类
+    let reason = if raw.contains("429") || raw.contains("RateLimit") || raw.contains("usage limit")
+    {
+        "额度用尽/请求过于频繁"
+    } else if raw.contains("404") || raw.contains("Not Found") {
+        "接口路径不存在（base_url 配置错误？）"
+    } else if raw.contains("401") || raw.contains("Authentication") || raw.contains("Unauthorized")
+    {
+        "API key 无效或未授权"
+    } else if raw.contains("403") || raw.contains("Forbidden") {
+        "无访问权限"
+    } else if raw.contains("timed out")
+        || raw.contains("APITimeout")
+        || raw.contains("Connection error")
+        || raw.contains("connect error")
+        || raw.contains("SSL")
+    {
+        "网络连接失败或超时"
+    } else if raw.contains("500") || raw.contains("502") || raw.contains("503") {
+        "模型服务端异常"
+    } else {
+        "模型服务不可用"
+    };
+    // 可切换模型：读当前配置，排除出错的那个
+    let alternatives = config::load()
+        .map(|cfg| {
+            cfg.models
+                .iter()
+                .filter(|m| m.name != model.name)
+                .map(|m| m.name.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let switch_tip = if alternatives.is_empty() {
+        "请先在「设置 → 模型」中添加一个可用模型。".to_string()
+    } else {
+        format!(
+            "请点击输入框上方「🤖 模型 ▾」切换到：{}。",
+            alternatives.join(" / ")
+        )
+    };
+    format!(
+        "⚠️ 模型「{name}」不可用：{reason}\n模型地址：{base}\n原始报错：{raw}\n{switch_tip}",
+        name = model.name,
+        base = model.base_url,
+        raw = raw,
+        switch_tip = switch_tip,
+    )
+}
+
 /// 跑一轮对话：发 chat 请求、消费事件流到 done/error。
 fn run_turn(
     answers: &Sender<AnswerEvent>,
@@ -178,6 +282,7 @@ fn run_turn(
     task_id: u64,
     text: &str,
     pinned_skills: &[String],
+    execution_mode: &str,
     cancel: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let model = resolve_model(model_name.as_deref()).map_err(anyhow::Error::msg)?;
@@ -197,14 +302,20 @@ fn run_turn(
             }
         })
         .collect();
-    let dangerous = vec!["write_file".to_string(), "shell".to_string()];
+    // 与 deepagents 内建工具名对齐（LocalShellBackend 装配出 execute 而非 shell）：
+    // shell 命令（rm/mv 等删除破坏性操作）、写文件、改文件都需 HITL 确认。
+    let dangerous = vec![
+        "execute".to_string(),
+        "write_file".to_string(),
+        "edit_file".to_string(),
+    ];
     let workspace = std::env::var("HOME")
         .map(|home| format!("{home}/OpenCopilet/workspace/task-{task_id}"))
         .unwrap_or_else(|_| std::env::temp_dir().join(format!("task-{task_id}")).to_string_lossy().into_owned());
 
     let req = ChatRequest::chat(
         format!("req-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()),
-        model,
+        model.clone(),
         vec![ChatMessage {
             role: "user".into(),
             content: text.to_string(),
@@ -215,7 +326,8 @@ fn run_turn(
         StopConditions::default(),
         Some(task_id),
         pinned_skills.to_vec(),
-    );
+    )
+    .with_execution_mode(execution_mode);
 
     // 整个轮次独占共享连接（事件流 + 确认回传都走它）。
     let svc_arc = shared_service().clone();
@@ -229,22 +341,47 @@ fn run_turn(
 
     // 流式消费：token 追加「正在生成」的 assistant 消息，过程事件打 Info。
     let mut streaming = String::new();
+    // 「本次始终允许」标志：仅本轮（当前 run_turn 请求）生效，回合结束销毁。
+    let mut always_allow = false;
     // 子任务中间输出的行缓冲（channel=info 的 token 聚合为整行后进活动日志）。
     let mut sub_log = String::new();
+    // 取消置位后无事件的最长等待：LLM 非流式调用可能长时间不产生事件，
+    // 协议级 cancel 要等它返回才生效；超过硬超时直接放弃本轮（按钮不卡死）。
+    let cancel_grace = std::time::Duration::from_secs(15);
+    let mut since_cancel: Option<std::time::Instant> = None;
     loop {
-        // 停止按钮：命中取消标志即结束本轮（尽力中断，事件边界生效）。
+        // 停止按钮：置位取消标志。
+        // 1) 先向 Python 发协议级 cancel，让执行流在 stream chunk 边界协作式中止
+        //    （真正停止生成，而不是只丢弃后续事件）；
+        // 2) 再发「⏹ 已停止」终态消息，UI 收到后才把按钮恢复为「发送」。
+        // 服务 hang 住时事件也停了，这里再兜底发一条终止消息，按钮不会永久卡死。
         if cancel.load(Ordering::Relaxed) {
-            let _ = answers.send((task_id, "assistant".into(), "⏹ 已停止".into()));
-            return Ok(());
+            if let Some(svc) = svc_guard.as_mut() {
+                let _ = svc.send_cancel(&req.id);
+            }
+            // 首次发现取消起计时；硬超时内无终止事件则放弃等待。
+            let deadline_passed = since_cancel
+                .get_or_insert(std::time::Instant::now())
+                .elapsed()
+                >= cancel_grace;
+            if deadline_passed {
+                let _ = answers.send((task_id, "assistant".into(), "⏹ 已停止（请求仍在后台执行，结果将被丢弃）".into()));
+                return Ok(());
+            }
+        } else {
+            since_cancel = None;
         }
+        // 带超时读取：长超时期间无事件（LLM 慢/无输出）也能回头检查取消标志。
         let ev = {
             let svc = svc_guard
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("Harness 服务不可用"))?;
-            match svc.next_event() {
-                Ok(Some(ev)) => ev,
-                Ok(None) => anyhow::bail!("Harness 服务意外退出（EOF）"),
-                Err(e) => return Err(e),
+            match svc.poll_event(std::time::Duration::from_millis(250)) {
+                EventPoll::Event(item) => match item? {
+                    Some(ev) => ev,
+                    None => anyhow::bail!("Harness 服务意外退出（EOF）"),
+                },
+                EventPoll::Timeout => continue,
             }
         };
         if ev.id != req.id {
@@ -315,7 +452,11 @@ fn run_turn(
             }
             "router_decision" => {
                 let mode = ev.mode.clone().unwrap_or_default();
-                let reason = ev.summary.clone().unwrap_or_default();
+                let reason = ev
+                    .reason
+                    .clone()
+                    .or_else(|| ev.summary.clone())
+                    .unwrap_or_default();
                 let label = if mode == "plan" { "已判定复杂任务，进入规划" } else { "简单任务，直接执行" };
                 let line = if reason.is_empty() { label.to_string() } else { format!("{label}（{reason}）") };
                 let _ = answers.send((task_id, "info".into(), format!("☰ {line}")));
@@ -399,13 +540,44 @@ fn run_turn(
             "confirm_request" => {
                 let confirm_id = ev.confirm_id.clone().unwrap_or_default();
                 let summary = ev.summary.clone().unwrap_or_default();
-                // 发确认请求到界面，阻塞等用户点击。
-                let (reply_tx, reply_rx) = std::sync::mpsc::channel::<bool>();
+                // 「本次始终允许」已生效：后续确认全部自动放行，不再弹条。
+                if always_allow {
+                    let _ = answers.send((task_id, "info".into(), format!("☑ 已放行（本轮始终允许）：{summary}")));
+                    let svc = svc_guard
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("Harness 服务不可用"))?;
+                    svc.send_confirm_response(&req.id, &confirm_id, true)
+                        .context("发送确认回传失败")?;
+                    continue;
+                }
+                // 发确认请求到界面，阻塞等用户点击。等待期间也响应停止：
+                // 取消等价「拒绝危险工具」，本轮继续到自然结束或事件边界退出。
+                let (reply_tx, reply_rx) = std::sync::mpsc::channel::<ConfirmReply>();
                 let _ = confirms.send(ConfirmRequest {
                     summary: summary.clone(),
                     reply: reply_tx,
                 });
-                let allow = reply_rx.recv().unwrap_or(false);
+                let mut allow = false;
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break; // 视为拒绝；下一轮循环顶部发终止消息
+                    }
+                    match reply_rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                        Ok(reply) => {
+                            match reply {
+                                ConfirmReply::Allow => allow = true,
+                                ConfirmReply::Deny => allow = false,
+                                ConfirmReply::AllowAllThisTurn => {
+                                    allow = true;
+                                    always_allow = true;
+                                }
+                            }
+                            break;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
                 // 协议允许：确认挂起期间该请求无后续事件，此时写回传是安全的。
                 let svc = svc_guard
                     .as_mut()
@@ -430,9 +602,61 @@ fn run_turn(
                 return Ok(());
             }
             "error" => {
-                anyhow::bail!(ev.message.unwrap_or_else(|| "未知错误".into()));
+                let raw = ev.message.unwrap_or_else(|| "未知错误".into());
+                anyhow::bail!("{}", model_error_hint(&raw, &model));
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str, base: &str) -> ModelSpec {
+        ModelSpec {
+            name: name.into(),
+            base_url: base.into(),
+            api_key: "k".into(),
+        }
+    }
+
+    #[test]
+    fn model_error_hint_classifies_api_errors() {
+        let m = spec("DeepSeek-V4-Flash", "https://x.example/api/v1");
+        let out = model_error_hint(
+            "执行失败：Error code: 429 - Daily usage limit exceeded",
+            &m,
+        );
+        assert!(out.contains("模型「DeepSeek-V4-Flash」不可用"));
+        assert!(out.contains("额度用尽"));
+        assert!(out.contains("https://x.example/api/v1"));
+        assert!(out.contains("原始报错"));
+
+        let out404 = model_error_hint(
+            "执行失败：Error code: 404 - 内部错误，请联系管理员",
+            &m,
+        );
+        assert!(out404.contains("base_url 配置错误"));
+
+        let out401 = model_error_hint("执行失败：Error code: 401 - Unauthorized", &m);
+        assert!(out401.contains("API key 无效"));
+    }
+
+    #[test]
+    fn model_error_hint_lists_alternatives_and_passes_through() {
+        let m = spec("DeepSeek-V4-Flash", "https://x.example/api/v1");
+        // HOME 未配置模型时应提示去设置添加；此处 config::load 可能读到真实配置，
+        // 只断言「非 API 错误透传」与「404 提示包含切换指引关键词」。
+        let plain = model_error_hint("执行失败：消息解析失败", &m);
+        assert_eq!(plain, "执行失败：消息解析失败");
+
+        let out = model_error_hint("执行失败：Error code: 404 - Not Found", &m);
+        assert!(
+            out.contains("切换到")
+                || out.contains("设置 → 模型"),
+            "应包含切换指引：{out}"
+        );
     }
 }

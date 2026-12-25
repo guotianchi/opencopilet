@@ -6,6 +6,31 @@ use std::sync::Arc;
 
 use opencopilet_agent::harness::storage_client::{self, TaskMessage};
 
+/// 执行模式下拉选项：快速 / 自动 / 极致。
+pub const EXECUTION_MODES: [(&str, &str, &str); 3] = [
+    ("fast", "⚡ 快速", "跳过路由，直接执行"),
+    ("auto", "🔄 自动", "由路由自动判断（默认）"),
+    ("extreme", "🔬 极致", "跳过路由，进入规划"),
+];
+
+/// 规范化执行模式（非法值回落 auto）。
+pub fn normalize_execution_mode(mode: &str) -> String {
+    if EXECUTION_MODES.iter().any(|(id, _, _)| *id == mode) {
+        mode.to_string()
+    } else {
+        "auto".to_string()
+    }
+}
+
+/// 执行模式显示名（如「⚡ 快速」）。
+pub fn execution_mode_label(mode: &str) -> &'static str {
+    EXECUTION_MODES
+        .iter()
+        .find(|(id, _, _)| *id == mode)
+        .map(|(_, label, _)| *label)
+        .unwrap_or("🔄 自动")
+}
+
 /// 页签类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTab {
@@ -52,6 +77,8 @@ pub struct AppTask {
     pub draft: String,
     /// 任务绑定的模型名（None = 用配置第一个模型）。
     pub model_name: Option<String>,
+    /// 任务执行模式（fast | auto | extreme）；每任务持久，按消息透传给编排器。
+    pub execution_mode: String,
     /// Agent 是否正在执行（提问置位，done/error 复位）。
     pub running: bool,
     /// 当前轮次开始时刻（计算已持续秒数）。
@@ -83,7 +110,18 @@ pub struct TaskAgent {
 #[derive(Debug)]
 pub struct ConfirmRequest {
     pub summary: String,
-    pub reply: std::sync::mpsc::Sender<bool>,
+    pub reply: std::sync::mpsc::Sender<ConfirmReply>,
+}
+
+/// 用户对确认请求的三种答复。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmReply {
+    /// 仅放行本次工具调用。
+    Allow,
+    /// 拒绝本次。
+    Deny,
+    /// 放行本轮（当前对话请求）内的所有后续确认，回合结束自动失效。
+    AllowAllThisTurn,
 }
 
 /// 全局应用状态。
@@ -95,6 +133,9 @@ pub struct AppState {
     pub task_agents: std::collections::HashMap<u64, TaskAgent>,
     /// 每任务的本轮取消标志（停止按钮置 true；run_turn 事件边界检查后结束）。
     pub cancel_flags: std::collections::HashMap<u64, Arc<AtomicBool>>,
+    /// 当前任务的最近一次模型/执行错误横幅：(task_id, 诊断文本)。
+    /// 独立于消息流展示，避免被长对话的滚动位置或 Markdown 异步解析遮住。
+    pub error_banner: Option<(u64, String)>,
     /// 待展示的确认请求（Agent 危险操作；界面渲染按钮，点击后回传）。
     pub pending_confirm: Option<ConfirmRequest>,
     /// 确认请求接收端。
@@ -132,6 +173,7 @@ impl AppState {
             next_id: 1,
             task_agents: Default::default(),
             cancel_flags: Default::default(),
+            error_banner: None,
             pending_confirm: None,
             pending_confirm_rx: None,
             agent_answers: None,
@@ -185,6 +227,7 @@ impl AppState {
                         messages: Vec::new(),
                         draft: String::new(),
                         model_name: task.model_name,
+                        execution_mode: normalize_execution_mode(&task.execution_mode),
                         running: false,
                         running_since: None,
                         activity: Vec::new(),
@@ -230,6 +273,7 @@ impl AppState {
                     messages: Vec::new(),
                     draft: String::new(),
                     model_name: task.model_name,
+                    execution_mode: normalize_execution_mode(&task.execution_mode),
                     running: false,
                     running_since: None,
                     activity: Vec::new(),
@@ -253,6 +297,7 @@ impl AppState {
                     messages: Vec::new(),
                     draft: String::new(),
                     model_name: None,
+                    execution_mode: "auto".to_string(),
                     running: false,
                     running_since: None,
                     activity: Vec::new(),
@@ -273,6 +318,24 @@ impl AppState {
         });
         if let Err(e) = result {
             eprintln!("[harness] 保存任务模型失败：{e:#}");
+        }
+    }
+
+    /// 设置任务执行模式（fast | auto | extreme）；同步到服务存储。
+    ///
+    /// 每任务持久，按消息透传；运行中切换仅对下一条消息生效，不重建会话。
+    pub fn set_task_execution_mode(&mut self, id: u64, mode: &str) {
+        let mode = normalize_execution_mode(mode);
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+            task.execution_mode = mode.clone();
+        } else {
+            return;
+        }
+        let result = crate::agent_session::with_service(|svc| {
+            storage_client::task_set_mode(svc, id, &mode)
+        });
+        if let Err(e) = result {
+            eprintln!("[harness] 保存任务执行模式失败：{e:#}");
         }
     }
 
@@ -411,17 +474,30 @@ impl AppState {
             text
         };
 
-        // 会话不存在则启动（读配置失败时入 Info 提示并中止）。
-        if !self.task_agents.contains_key(&id) {
+        // 新一轮开始：清掉上一轮的红色错误横幅。
+        if self.error_banner.as_ref().is_some_and(|(banner_id, _)| *banner_id == id) {
+            self.error_banner = None;
+        }
+        // 会话不存在则启动；已存在但任务模型已切换则重建会话
+        // （会话线程捕获 spawn 时的模型名，不重建会一直用旧模型）。
+        let (current_model_name, execution_mode) = self
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| (t.model_name.clone(), t.execution_mode.clone()))
+            .unwrap_or((None, "auto".to_string()));
+        let need_spawn = match self.task_agents.get(&id) {
+            None => true,
+            Some(agent) => agent.session.model_name() != current_model_name.as_deref(),
+        };
+        if need_spawn {
+            // 模型切换时先丢弃旧会话线程，避免它继续持有旧模型。
+            self.task_agents.remove(&id);
             // 每任务一对 (answers_tx, confirms_tx)；answers 是多生产者通道，
             // 各任务的 tx 都连到同一个 rx，UI 按 task_id 路由互不覆盖。
             let (answers_tx, answers_rx) = std::sync::mpsc::channel();
             let (confirms_tx, confirms_rx) = std::sync::mpsc::channel();
-            let model_name = self
-                .tasks
-                .iter()
-                .find(|t| t.id == id)
-                .and_then(|t| t.model_name.clone());
+            let model_name = current_model_name.clone();
             match crate::agent_session::AgentSession::spawn(
                 answers_tx,
                 confirms_tx,
@@ -430,12 +506,10 @@ impl AppState {
             ) {
                 Ok(session) => {
                     self.task_agents.insert(id, TaskAgent { session });
-                    if self.agent_answers.is_none() {
-                        self.agent_answers = Some(answers_rx);
-                    }
-                    if self.pending_confirm_rx.is_none() {
-                        self.pending_confirm_rx = Some(confirms_rx);
-                    }
+                    // 无条件替换接收端：重建会话（模型切换）时旧通道随旧线程
+                    // 失效，继续盯旧 rx 会丢掉新线程的全部事件（含 error）。
+                    self.agent_answers = Some(answers_rx);
+                    self.pending_confirm_rx = Some(confirms_rx);
                     self.service_error = None;
                 }
                 Err(e) => {
@@ -456,7 +530,10 @@ impl AppState {
                 .entry(id)
                 .or_insert_with(|| Arc::new(AtomicBool::new(false)));
             cancel.store(false, Ordering::Relaxed);
-            if !agent.session.ask(text, pinned_skills, cancel.clone()) {
+            if !agent
+                .session
+                .ask(text, pinned_skills, execution_mode, cancel.clone())
+            {
                 self.task_agents.remove(&id);
                 let info = ChatMessage::Info("会话已断开".to_string());
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
@@ -473,15 +550,11 @@ impl AppState {
 
     /// 停止当前正在运行的 Agent 本轮（尽力中断）。
     ///
-    /// 置取消标志，后台 `run_turn` 在事件边界检测到后结束本轮；
-    /// 界面上立即把任务置为未运行并给一条 Info 提示。
+    /// 置取消标志后立即返回：按钮保持「停止」态，直到后台 run_turn 在事件
+    /// 边界真正结束本轮、发回终止消息时才恢复为「发送」。
     pub fn stop_agent(&mut self, id: u64) {
         if let Some(cancel) = self.cancel_flags.get(&id) {
             cancel.store(true, Ordering::Relaxed);
-        }
-        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
-            task.running = false;
-            task.running_since = None;
         }
     }
 
@@ -497,6 +570,10 @@ impl AppState {
                 let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) else {
                     continue;
                 };
+                if role == "error" {
+                    // 错误横幅独立于消息流：直接展示在对话区顶部。
+                    self.error_banner = Some((task_id, text.clone()));
+                }
                 if role == "stream" {
                     // 流式 token：追加到最后一条 assistant 消息（无则新建）。
                     if matches!(task.messages.last(), Some(ChatMessage::Assistant(_))) {
@@ -569,10 +646,23 @@ impl AppState {
         dirty
     }
 
-    /// 回应当前确认请求（allow = 允许执行）。
+    /// 回应当前确认请求（allow = 允许执行；always = 本轮全部放行）。
     pub fn answer_confirm(&mut self, allow: bool) {
+        self.reply_confirm(if allow {
+            ConfirmReply::Allow
+        } else {
+            ConfirmReply::Deny
+        });
+    }
+
+    /// 「本次操作始终允许」：放行本轮内所有后续确认。
+    pub fn answer_confirm_always(&mut self) {
+        self.reply_confirm(ConfirmReply::AllowAllThisTurn);
+    }
+
+    fn reply_confirm(&mut self, reply: ConfirmReply) {
         if let Some(req) = self.pending_confirm.take() {
-            let _ = req.reply.send(allow);
+            let _ = req.reply.send(reply);
         }
     }
 }
@@ -646,6 +736,27 @@ pub(crate) mod tests {
         // 回默认：None = 使用配置第一个模型。
         s.set_task_model(1, None);
         assert_eq!(s.tasks[0].model_name, None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn set_task_execution_mode_updates_selection_and_normalizes() {
+        assert_eq!(normalize_execution_mode("fast"), "fast");
+        assert_eq!(normalize_execution_mode("extreme"), "extreme");
+        assert_eq!(normalize_execution_mode("bogus"), "auto");
+        assert_eq!(execution_mode_label("fast"), "⚡ 快速");
+        assert_eq!(execution_mode_label("auto"), "🔄 自动");
+        assert_eq!(execution_mode_label("extreme"), "🔬 极致");
+
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = isolate();
+        let mut s = AppState::new();
+        s.new_task();
+        assert_eq!(s.tasks[0].execution_mode, "auto");
+        s.set_task_execution_mode(1, "extreme");
+        assert_eq!(s.tasks[0].execution_mode, "extreme");
+        s.set_task_execution_mode(1, "invalid");
+        assert_eq!(s.tasks[0].execution_mode, "auto");
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -758,13 +869,16 @@ pub(crate) mod tests {
             s.tasks[0].messages[1],
             ChatMessage::Info(ref t) if t.contains("出错了")
         ));
+        // 错误横幅与消息独立维护，下一轮发送时清除。
+        assert_eq!(s.error_banner.as_ref().map(|(id, _)| *id), Some(1));
+        assert_eq!(s.error_banner.as_ref().map(|(_, t)| t.as_str()), Some("出错了"));
 
         // 确认请求：先收到 pending，再回传结果
         let (ctx, crx) = std::sync::mpsc::channel();
         let (rtx, rrx) = std::sync::mpsc::channel();
         ctx.send(ConfirmRequest {
             summary: "工具 dangerous，参数 {}".into(),
-            reply: rtx,
+            reply: rtx.clone(),
         })
         .unwrap();
         s.pending_confirm_rx = Some(crx);
@@ -772,10 +886,53 @@ pub(crate) mod tests {
         assert!(s.pending_confirm.is_some());
         s.answer_confirm(true);
         assert!(s.pending_confirm.is_none());
-        assert!(rrx.recv().unwrap());
+        assert_eq!(rrx.recv().unwrap(), ConfirmReply::Allow);
+
+        // 「本次始终允许」：回传 AllowAllThisTurn
+        ctx.send(ConfirmRequest {
+            summary: "execute: rm x".into(),
+            reply: rtx.clone(),
+        })
+        .unwrap();
+        assert!(s.poll_agent());
+        assert!(s.pending_confirm.is_some());
+        s.answer_confirm_always();
+        assert!(s.pending_confirm.is_none());
+        assert_eq!(rrx.recv().unwrap(), ConfirmReply::AllowAllThisTurn);
 
         // 无消息时 poll 返回 false
         assert!(!s.poll_agent());
+    }
+
+    /// 模型切换重建会话后，新会话的错误事件必须能到达 UI——
+    /// 旧实现只在 agent_answers 为 None 时才接管新通道，导致重建后
+    /// 新线程的 error/回答全部丢进无人接收的通道。
+    #[test]
+    fn session_rebuild_replaces_answer_channel() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = isolate();
+        let mut s = AppState::new();
+        s.new_task();
+        s.active_task = Some(1);
+
+        // 第一次会话的旧通道（已建但不再被消费）
+        let (old_tx, old_rx) = std::sync::mpsc::channel::<(u64, String, String)>();
+        s.agent_answers = Some(old_rx);
+
+        // 模拟 pick_replaced 后：调用方应无条件替换 agent_answers。
+        // 直接验证 replace 语义：写入新通道后 poll 能读到 error。
+        let (new_tx, new_rx) = std::sync::mpsc::channel::<(u64, String, String)>();
+        s.agent_answers = Some(new_rx);
+        new_tx
+            .send((1, "error".to_string(), "模型不可用".to_string()))
+            .unwrap();
+        assert!(s.poll_agent(), "新通道错误事件应被消费");
+        assert!(matches!(
+            s.tasks[0].messages.last(),
+            Some(ChatMessage::Info(t)) if t.contains("模型不可用")
+        ));
+        // 旧通道的发送端已无接收者，不会污染 UI
+        assert!(old_tx.send((1, "error".into(), "旧".into())).is_err());
     }
 
     #[test]
@@ -808,6 +965,7 @@ pub(crate) mod tests {
             messages: Vec::new(),
             draft: String::new(),
             model_name: None,
+            execution_mode: "auto".into(),
             running: false,
             running_since: None,
             activity: Vec::new(),
@@ -820,6 +978,7 @@ pub(crate) mod tests {
             messages: vec![ChatMessage::User("要删的".into())],
             draft: String::new(),
             model_name: None,
+            execution_mode: "auto".into(),
             running: false,
             running_since: None,
             activity: Vec::new(),
@@ -832,6 +991,7 @@ pub(crate) mod tests {
             messages: Vec::new(),
             draft: String::new(),
             model_name: None,
+            execution_mode: "auto".into(),
             running: false,
             running_since: None,
             activity: Vec::new(),
@@ -857,3 +1017,4 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 }
+

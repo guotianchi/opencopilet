@@ -87,6 +87,9 @@ pub struct ChatRequest {
     /// 用户点名挂载的 skill（斜杠命令解析而来；空=模型自主渐进加载）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_skills: Vec<String>,
+    /// 执行模式：auto=router 判定；fast=直入 react_direct；extreme=直入 planner。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub execution_mode: String,
     /// 管理动作的负载（task.create 的 title 等）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
@@ -117,8 +120,15 @@ impl ChatRequest {
             stop,
             task_id,
             pinned_skills,
+            execution_mode: String::new(),
             payload: None,
         }
+    }
+
+    /// 设置执行模式（fast | auto | extreme）。
+    pub fn with_execution_mode(mut self, execution_mode: impl Into<String>) -> Self {
+        self.execution_mode = execution_mode.into();
+        self
     }
 
     /// 构造管理动作请求（ping / task.*）。
@@ -135,6 +145,7 @@ impl ChatRequest {
             stop: StopConditions::default(),
             task_id: None,
             pinned_skills: Vec::new(),
+            execution_mode: String::new(),
             payload,
         }
     }
@@ -193,6 +204,9 @@ pub struct HarnessEvent {
     /// router_decision：react | plan。
     #[serde(default)]
     pub mode: Option<String>,
+    /// router_decision：判定理由（含跳过路由的用户模式说明）。
+    #[serde(default)]
+    pub reason: Option<String>,
     /// plan_created：子任务数组 [{id,title,description,depends_on}]。
     #[serde(default)]
     pub plan: Option<Value>,
@@ -287,6 +301,39 @@ mod tests {
         );
         let v: Value = serde_json::from_str(&req.to_line().unwrap()).unwrap();
         assert!(v.get("pinned_skills").is_none(), "空 pinned_skills 不序列化");
+        assert!(v.get("execution_mode").is_none(), "未指定执行模式时不序列化");
+    }
+
+    #[test]
+    fn chat_request_execution_mode_roundtrip() {
+        for mode in ["fast", "auto", "extreme"] {
+            let req = ChatRequest::chat(
+                "req-mode",
+                ModelSpec {
+                    name: "glm".into(),
+                    base_url: "https://api.example.com/v1".into(),
+                    api_key: "sk".into(),
+                },
+                vec![ChatMessage {
+                    role: "user".into(),
+                    content: "你好".into(),
+                }],
+                "/tmp/ws",
+                vec![],
+                vec![],
+                StopConditions::default(),
+                None,
+                vec![],
+            )
+            .with_execution_mode(mode);
+            let v: Value = serde_json::from_str(&req.to_line().unwrap()).unwrap();
+            assert_eq!(v["execution_mode"], mode);
+        }
+        let legacy: ChatRequest = serde_json::from_str(
+            r#"{"type":"request","id":"m0","action":"task.create","payload":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.execution_mode, "");
     }
 
     #[test]
@@ -377,6 +424,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ev.mode.as_deref(), Some("plan"));
+        let rd = parse_event_line(
+            r#"{"type":"router_decision","id":"r1","mode":"react","reason":"用户选择「快速」，跳过路由"}"#,
+        )
+        .unwrap();
+        assert_eq!(rd.reason.as_deref(), Some("用户选择「快速」，跳过路由"));
         let plan = ev.plan.unwrap();
         assert_eq!(plan[0]["id"], "s1");
         assert_eq!(plan[0]["depends_on"][0], "s0");

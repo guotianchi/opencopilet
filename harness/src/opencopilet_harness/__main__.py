@@ -11,8 +11,11 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 
+from .cancellation import TurnCancelled, check_cancelled, clear, event_for, request_cancel
 from .confirm import ConfirmBridge
+from .langsmith_config import apply_from_config
 from .orchestrator import run_orchestration
 from .protocol import decode_line, event_error, result_err, result_ok
 
@@ -26,6 +29,7 @@ def _handle_manage(req, storage) -> str:
         task = storage.create_task(
             str(payload.get("title", "新任务")),
             payload.get("model_name"),
+            str(payload.get("execution_mode", "auto")),
         )
         return result_ok(req.id, task)
     if req.action == "task.list":
@@ -35,6 +39,9 @@ def _handle_manage(req, storage) -> str:
         return result_ok(req.id, {"deleted": ok})
     if req.action == "task.set_model":
         ok = storage.set_model(int(payload.get("id", 0)), payload.get("model_name"))
+        return result_ok(req.id, {"updated": ok})
+    if req.action == "task.set_mode":
+        ok = storage.set_mode(int(payload.get("id", 0)), str(payload.get("execution_mode", "auto")))
         return result_ok(req.id, {"updated": ok})
     if req.action == "task.rename":
         ok = storage.rename(int(payload.get("id", 0)), str(payload.get("title", "")))
@@ -62,9 +69,6 @@ def _spawn_confirm_reader(bridge: ConfirmBridge) -> None:
     threading.Thread(target=reader, daemon=True).start()
 
 
-import threading  # noqa: E402  （供 _spawn_confirm_reader 使用）
-
-
 def run_once_stdio() -> int:
     line = sys.stdin.readline()
     if not line.strip():
@@ -79,6 +83,9 @@ def run_once_stdio() -> int:
     bridge = ConfirmBridge(req.id)
     if req.dangerous_tools:
         _spawn_confirm_reader(bridge)
+
+    # 单次模式入口：按 config.toml 注入 LangSmith 追踪环境变量。
+    apply_from_config()
 
     try:
         # 双模式编排：router 判定 plan/react；plan 走拆解-执行-验收-重规划循环。
@@ -130,10 +137,14 @@ async def _serve_asyncio() -> int:
             from .protocol import event_done
 
             print(event_done(req.id, str(answer)), flush=True)
+        except TurnCancelled:
+            # 用户主动停止：静默退出（GUI 已发「已停止」终态消息并恢复按钮）。
+            pass
         except Exception as e:  # noqa: BLE001
             print(event_error(req.id, f"执行失败：{e}"), flush=True)
         finally:
             active_bridges.pop(req.id, None)
+            clear(req.id)
 
     while True:
         line = await reader.readline()
@@ -152,6 +163,13 @@ async def _serve_asyncio() -> int:
                 bridge.push_response(str(obj.get("confirm_id", "")), bool(obj.get("allow")))
             continue
 
+        # 取消指令：置位取消标志；执行线程在下一个事件边界抛 TurnCancelled
+        # 静默中止（不发 done/error，GUI 已自行发过「已停止」终态消息）。
+        # 请求未在执行时标志不存在，过期取消被忽略。
+        if obj.get("type") == "cancel":
+            request_cancel(str(obj.get("id", "")))
+            continue
+
         try:
             req = decode_line(line.decode("utf-8"))
         except Exception as e:  # noqa: BLE001
@@ -161,6 +179,9 @@ async def _serve_asyncio() -> int:
         if req.action != "chat":
             print(_handle_manage(req, storage), flush=True)
             continue
+        event_for(req.id)  # 预建取消标志：cancel 先于/并发于执行开始也生效
+        # 每次收 chat 请求前重新读盘注入：GUI 改配置后下一次请求即生效（热生效）。
+        apply_from_config()
         asyncio.create_task(run_chat(req))
 
     storage.close()

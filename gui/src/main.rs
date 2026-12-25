@@ -8,7 +8,9 @@ mod app_state;
 mod cli_tab;
 mod settings_window;
 
-use app_state::{ActivityEntry, AppTab, AppState, ChatMessage};
+use app_state::{
+    ActivityEntry, AppTab, AppState, ChatMessage, EXECUTION_MODES, execution_mode_label,
+};
 use gpui::{
     Animation, AnimationExt, App, Bounds, Context, Entity, SharedString, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, rgb, size,
@@ -56,12 +58,41 @@ fn main() {
     });
 }
 
-/// 渲染前轮询后台结果；有变化时请求重绘。
-fn flush_edits(this: &mut MainWindow, cx: &mut Context<MainWindow>) {
+/// 轮询后台结果；有变化时请求重绘。
+///
+/// 由定时任务在「非渲染」路径调用：Render 内调用 `cx.notify()` 不会可靠地
+/// 调度下一帧（gpui 把 notify 当 effect 处理并在 draw 结束时清空 effect 队列），
+/// 一旦 running 变 false 动画帧源停止，消息已进 AppState 但界面仍停在旧帧。
+fn flush_edits(this: &mut MainWindow, window: &mut Window, cx: &mut Context<MainWindow>) {
     let dirty = this.state.update(cx, |s, _cx| s.poll_cli_results() || s.poll_agent());
     if dirty {
+        window.refresh();
         cx.notify();
     }
+}
+
+/// 周期轮询后台结果（25ms）：消息/确认/活动日志到达即重绘。
+///
+/// 不依赖 gpui 的 `notify` 链路（实测 `cx.notify()` 后窗口可能不重绘：
+/// 事件都进了 AppState 但界面仍停在旧帧）。轮询到新事件时直接
+/// `window.refresh()` 强制窗口标脏并调度下一帧，保证界面必然刷新。
+const POLL_INTERVAL_MS: u64 = 25;
+
+fn spawn_agent_poller(_this: gpui::WeakEntity<MainWindow>, window: &Window, cx: &mut Context<MainWindow>) {
+    cx.spawn_in(window, async move |weak, cx| {
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(POLL_INTERVAL_MS))
+                .await;
+            if weak
+                .update_in(cx, |this, window, cx| flush_edits(this, window, cx))
+                .is_err()
+            {
+                break; // 窗口已关闭
+            }
+        }
+    })
+    .detach();
 }
 
 /// 根组件：左栏 + 主区。
@@ -75,6 +106,8 @@ struct MainWindow {
     task_menu_open: Option<u64>,
     /// 当前展开模型选择器的任务 id（None = 全部关闭）。
     model_menu_open: Option<u64>,
+    /// 当前展开执行模式选择器的任务 id（None = 全部关闭）。
+    mode_menu_open: Option<u64>,
     /// 正在双击改名的任务 id（None = 无编辑态）。
     renaming_task: Option<u64>,
     /// 标题改名编辑框（进入编辑态时填入原标题，Enter 提交 / Esc 取消）。
@@ -131,12 +164,39 @@ impl MainWindow {
             },
         )
         .detach();
+        // 后台轮询：周期性消费 Agent/CLI 回传并触发重绘（非渲染路径）。
+        let this = cx.weak_entity();
+        spawn_agent_poller(this, window, cx);
+        // 窗口刚打开时把历史对话滚到最底部：
+        // 首帧中长消息的 Markdown 解析走后台任务，内容高度尚未到位，
+        // 仅靠首帧一次 scroll_to_bottom 会停在半截；这里在解析通常完成的
+        // 几个时间点补滚并请求重绘，确保打开即看到最新对话。
+        let this = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                for delay_ms in [80u64, 250, 700, 1500] {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(delay_ms))
+                        .await;
+                    if this
+                        .update_in(cx, |this, _window, cx| {
+                            this.agent_scroll.scroll_to_bottom();
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break; // 窗口已关闭
+                    }
+                }
+            })
+            .detach();
         Self {
             state,
             agent_input,
             cli_input,
             task_menu_open: None,
             model_menu_open: None,
+            mode_menu_open: None,
             renaming_task: None,
             rename_input,
             agent_scroll: gpui::ScrollHandle::new(),
@@ -253,8 +313,6 @@ impl MainWindow {
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _ = window;
-        // 消费输入回调排队的编辑（设置页表单等）。
-        flush_edits(self, cx);
         let state = self.state.read(cx);
         let active_id = state.active_task;
         let tasks = state.tasks.clone();
@@ -270,6 +328,12 @@ impl Render for MainWindow {
             .find(|t| Some(t.id) == active_id)
             .map(|t| t.active_tab)
             .unwrap_or(AppTab::Agent);
+        // 右上角标题跟随活动任务名（新建/改名后同步），而非 id 拼的固定文案。
+        let active_title = state
+            .tasks
+            .iter()
+            .find(|t| Some(t.id) == active_id)
+            .map(|t| t.title.clone());
         let service_error = state.service_error.clone();
 
         div()
@@ -309,9 +373,9 @@ impl Render for MainWindow {
                             .text_xs()
                             .text_color(rgb(0x55556a))
                             .text_right()
-                            .child(match active_id {
-                                Some(id) => {
-                                    format!("任务 {id} — 对话或执行 CLI 命令")
+                            .child(match active_title {
+                                Some(title) => {
+                                    format!("{title} — 对话或执行 CLI 命令")
                                 }
                                 None => "新建任务开始使用".to_string(),
                             }),
@@ -489,6 +553,9 @@ impl Render for MainWindow {
                 if this.task_menu_open.is_some() {
                     this.task_menu_open = None;
                 }
+                if this.mode_menu_open.is_some() {
+                    this.mode_menu_open = None;
+                }
                 let _ = ev;
                 cx.notify();
             }))
@@ -507,6 +574,8 @@ impl Render for MainWindow {
                     .on_click(cx.listener(
                         move |this, _ev, _window, cx| {
                             // 遮挡式 hitbox 已阻断行点击；此处切换菜单开关。
+                            this.model_menu_open = None;
+                            this.mode_menu_open = None;
                             this.task_menu_open = if menu_open {
                                 None
                             } else {
@@ -675,6 +744,7 @@ impl Render for MainWindow {
                                         self.state.clone(),
                                         &self.agent_input,
                                         self.model_menu_open,
+                                        self.mode_menu_open,
                                         &self.agent_scroll,
                                         &mut self.agent_last_len,
                                         &mut self.agent_last_tail_len,
@@ -700,6 +770,7 @@ fn agent_pane(
     state: Entity<AppState>,
     agent_input_handle: &Entity<TextareaState>,
     model_menu_open: Option<u64>,
+    mode_menu_open: Option<u64>,
     scroll: &gpui::ScrollHandle,
     last_len: &mut usize,
     last_tail_len: &mut usize,
@@ -725,9 +796,15 @@ fn agent_pane(
     };
     // task.id 是 Copy 值：供停止按钮 listener 捕获，避免借用 task/cx。
     let task_id = task.id;
+    let task_running = task.running;
     let model_name = task.model_name.clone();
+    let execution_mode = task.execution_mode.clone();
     let messages: Vec<ChatMessage> = task.messages.clone();
     let confirm_summary = s.pending_confirm.as_ref().map(|c| c.summary.clone());
+    let error_banner = s
+        .error_banner
+        .as_ref()
+        .and_then(|(id, msg)| (*id == task_id).then(|| msg.clone()));
 
     // 斜杠命令补全候选：输入以 / 开头时，列出前缀匹配的 skill（名 + 描述）。
     let input_val = agent_input_handle.read(cx).value().to_string();
@@ -818,6 +895,22 @@ fn agent_pane(
                             )
                             .child(
                                 div()
+                                    .id("confirm-allow-turn")
+                                    .flex_shrink_0()
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_1()
+                                    .bg(rgb(0x1971c2))
+                                    .text_sm()
+                                    .text_color(rgb(0xffffff))
+                                    .child("本次始终允许")
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.state.update(cx, |s, _cx| s.answer_confirm_always());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
                                     .id("confirm-deny")
                                     .flex_shrink_0()
                                     .rounded_md()
@@ -833,6 +926,29 @@ fn agent_pane(
                                     })),
                             ),
                     ),
+            )
+        })
+        // 模型错误横幅：独立于消息流，直接展示在对话区顶部，
+        // 不经过 Markdown 异步解析，也不受长对话滚动位置影响。
+        .when_some(error_banner, |pane, err| {
+            pane.child(
+                div()
+                    .id("agent-error-banner")
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(0x4a1120))
+                    .border_b_1()
+                    .border_color(rgb(0xc92a2a))
+                    .children(err.lines().map(|line| {
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xffc9d3))
+                            .child(line.to_string())
+                    })),
             )
         })
         // 消息流
@@ -864,7 +980,23 @@ fn agent_pane(
                             ),
                     )
                 })
-                .children(messages.iter().enumerate().map(|(idx, m)| match m {
+                .children(messages.iter().enumerate().map(|(idx, m)| {
+                    // TextView 按 element id 缓存解析状态：id 必须随内容而非
+                    // 列表下标走。此前用 msg-{role}-{idx}，done 固化删除流式
+                    // 半成品会让其后所有消息下标前移，旧消息 id 不变内容大变，
+                    // 触发 >4KB 后台重解析空窗（历史"消失"直到重启）。
+                    // 用内容指纹作 id：内容不变 id 不变，删除只影响被删那条。
+                    let idx = idx; // 保留枚举：同内容重复消息指纹相同，拼 idx 防撞 id。
+                    let fingerprint = |role: &str, text: &str| -> SharedString {
+                        use std::collections::hash_map::DefaultHasher;
+                        use std::hash::{Hash, Hasher};
+                        let mut h = DefaultHasher::new();
+                        role.hash(&mut h);
+                        text.hash(&mut h);
+                        let hash = h.finish();
+                        SharedString::from(format!("msg-{role}-{hash:016x}-{idx}"))
+                    };
+                    match m {
                     ChatMessage::User(text) => div()
                         .flex()
                         .justify_end()
@@ -879,7 +1011,7 @@ fn agent_pane(
                                 // TextView 支持选择复制；id 须稳定唯一。
                                 .child(
                                     gpui_component::text::TextView::markdown(
-                                        SharedString::from(format!("msg-u-{idx}")),
+                                        fingerprint("u", text),
                                         text.clone(),
                                     )
                                     .selectable(true),
@@ -896,22 +1028,27 @@ fn agent_pane(
                         // 长段落仅在窗口边缘换行，不在中途限宽。
                         .child(
                             gpui_component::text::TextView::markdown(
-                                SharedString::from(format!("msg-a-{idx}")),
+                                fingerprint("a", text),
                                 text.clone(),
                             )
                             .selectable(true),
                         ),
                     ChatMessage::Info(text) => div()
                         .text_xs()
-                        .text_color(rgb(0x8888a0))
+                        .text_color(if text.starts_with("错误：") {
+                            rgb(0xff878f)
+                        } else {
+                            rgb(0x8888a0)
+                        })
                         .overflow_hidden()
                         .child(
                             gpui_component::text::TextView::markdown(
-                                SharedString::from(format!("msg-i-{idx}")),
+                                fingerprint("i", text),
                                 text.clone(),
                             )
                             .selectable(true),
                         ),
+                    }
                 })),
         )
         // 实时活动日志（Agent 运行中显示，类似编码助手的操作日志面板）
@@ -930,30 +1067,22 @@ fn agent_pane(
                 .gap_2()
                 .border_t_1()
                 .border_color(rgb(0x2a2a3a))
-                .child(agent_input(agent_input_handle))
+                .child(agent_input(
+                    agent_input_handle,
+                    &execution_mode,
+                    task_id,
+                    mode_menu_open,
+                    cx,
+                ))
                 .child(model_picker(
                     model_name,
                     task_id,
                     model_menu_open,
                     cx,
                 ))
-                // 停止按钮：始终显示；非运行中点击无副作用（stop_agent 置空标志）。
-                .child(stop_button(task_id, cx))
-                .child(
-                    div()
-                        .id("send")
-                        .rounded_md()
-                        .px_4()
-                        .py_2()
-                        .bg(rgb(0x3b5bdb))
-                        .hover(|s| s.bg(rgb(0x4c6ef5)))
-                        .text_sm()
-                        .text_color(rgb(0xffffff))
-                        .child("发送 ⏎")
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.submit_agent(window, cx);
-                        })),
-                ),
+                // 发送/停止一体按钮：空闲为「发送 ⏎」；运行中变为红色
+                //「■ 停止」，点击终止本轮后按钮恢复「发送 ⏎」。
+                .child(send_toggle_button(task_id, task_running, cx)),
         )
         .into_any_element()
 }
@@ -979,7 +1108,7 @@ fn model_picker(
         .occlude()
         .child(
             div()
-                .id("model-picker-button")
+                .id(SharedString::from(format!("model-picker-button-{task_id}")))
                 .rounded_md()
                 .px_2()
                 .py_2()
@@ -989,13 +1118,15 @@ fn model_picker(
                 .hover(|s| s.bg(rgb(0x24243a)).text_color(rgb(0xe0e0f0)))
                 .child(format!("🤖 {current} ▾"))
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.task_menu_open = None;
+                    this.mode_menu_open = None;
                     this.model_menu_open = if menu_open { None } else { Some(task_id) };
                     cx.notify();
                 })),
         );
     if menu_open {
         let items = div()
-            .id("model-picker-items")
+            .id(SharedString::from(format!("model-picker-items-{task_id}")))
             .absolute()
             .bottom(px(-4.))
             .right_0()
@@ -1010,7 +1141,9 @@ fn model_picker(
                 let name = name.clone();
                 let selected = Some(name.as_str()) == current_model.as_deref();
                 div()
-                    .id(SharedString::from(format!("model-item-{name}")))
+                    .id(SharedString::from(format!(
+                        "model-item-{name}-{task_id}"
+                    )))
                     .px_3()
                     .py_2()
                     .text_sm()
@@ -1035,7 +1168,7 @@ fn model_picker(
             }))
             .child(
                 div()
-                    .id("model-item-none")
+                    .id(SharedString::from(format!("model-item-none-{task_id}")))
                     .px_3()
                     .py_2()
                     .text_sm()
@@ -1059,30 +1192,157 @@ fn model_picker(
     picker.into_any_element()
 }
 
-/// Agent 输入框：gpui-component Input，Change 写回草稿，回车触发发送。
-fn agent_input(input: &Entity<TextareaState>) -> gpui::AnyElement {
+/// 执行模式选择器：叠在输入框左下角，菜单向上弹出。
+///
+/// 胶囊与菜单均为 absolute 定位、挂在输入框容器的 relative 上下文内，
+/// 因此不会挤压输入框宽度；Textarea 预留底部内边距避免文字压到胶囊。
+fn mode_picker(
+    current_mode: &str,
+    task_id: u64,
+    menu_open: Option<u64>,
+    cx: &mut Context<MainWindow>,
+) -> Vec<gpui::AnyElement> {
+    let menu_open = menu_open == Some(task_id);
+    let label = execution_mode_label(current_mode);
+    let mut elements = vec![div()
+        .id(SharedString::from(format!("mode-picker-button-{task_id}")))
+        .absolute()
+        .bottom(px(8.))
+        .left(px(8.))
+        .occlude()
+        .rounded_md()
+        .px_2()
+        .py_1()
+        .bg(rgb(0x2a2a44))
+        .border_1()
+        .border_color(rgb(0x3d3d60))
+        .text_xs()
+        .whitespace_nowrap()
+        .text_color(rgb(0xc8c8e8))
+        .hover(|h| h.bg(rgb(0x36365a)).text_color(rgb(0xffffff)))
+        .child(format!("{label} ▾"))
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            this.task_menu_open = None;
+            this.model_menu_open = None;
+            this.mode_menu_open = if menu_open { None } else { Some(task_id) };
+            cx.notify();
+        }))
+        .into_any_element()];
+
+    if menu_open {
+        elements.push(
+            div()
+                .id(SharedString::from(format!("mode-picker-items-{task_id}")))
+                .absolute()
+                .bottom(px(40.))
+                .left(px(8.))
+                .occlude()
+                .min_w(px(220.))
+                .rounded_md()
+                .bg(rgb(0x24243a))
+                .border_1()
+                .border_color(rgb(0x3a3a55))
+                .overflow_hidden()
+                .shadow_lg()
+                .children(EXECUTION_MODES.iter().map(|(mode, label, desc)| {
+                    let mode = *mode;
+                    let label = *label;
+                    let desc = *desc;
+                    let selected = mode == current_mode;
+                    div()
+                        .id(SharedString::from(format!(
+                            "mode-item-{mode}-{task_id}"
+                        )))
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .when(selected, |s| s.bg(rgb(0x2f2f52)))
+                        .hover(|h| h.bg(rgb(0x3a3a55)))
+                        .child(
+                            div()
+                                .text_sm()
+                                .whitespace_nowrap()
+                                .text_color(if selected {
+                                    rgb(0x748ffc)
+                                } else {
+                                    rgb(0xe0e0f0)
+                                })
+                                .child(if selected {
+                                    format!("✓ {label}")
+                                } else {
+                                    label.to_string()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x8888a0))
+                                .child(desc),
+                        )
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.state.update(cx, |s, _cx| {
+                                s.set_task_execution_mode(task_id, mode)
+                            });
+                            this.mode_menu_open = None;
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element(),
+        );
+    }
+    elements
+}
+
+/// Agent 输入框：gpui-component Textarea，Change 写回草稿，回车触发发送。
+/// 左下角叠加执行模式胶囊，底部预留内边距避免文字压到胶囊。
+fn agent_input(
+    input: &Entity<TextareaState>,
+    current_mode: &str,
+    task_id: u64,
+    mode_menu_open: Option<u64>,
+    cx: &mut Context<MainWindow>,
+) -> gpui::AnyElement {
     div()
+        .relative()
         .flex_1()
         .min_w_0()
         // 5 倍输入框高度：多行编辑区，Enter 发送、Shift+Enter 换行。
-        .child(Textarea::new(input).h(px(133.)))
+        // pb 预留胶囊高度，避免多行输入时文字压到左下角模式选择胶囊。
+        .child(Textarea::new(input).h(px(133.)).pb(px(32.)))
+        .children(mode_picker(current_mode, task_id, mode_menu_open, cx))
         .into_any_element()
 }
 
-/// 停止按钮：停止当前正在运行的 Agent 本轮（尽力中断）。
-fn stop_button(task_id: u64, cx: &mut Context<MainWindow>) -> gpui::AnyElement {
+/// 发送/停止一体按钮：空闲为「发送 ⏎」（发送输入框草稿）；任务运行中
+/// 变为红色「■ 停止」（中断本轮）；停止后随 running 状态恢复「发送 ⏎」。
+fn send_toggle_button(
+    task_id: u64,
+    running: bool,
+    cx: &mut Context<MainWindow>,
+) -> gpui::AnyElement {
+    let (label, bg, hover, id) = if running {
+        ("■ 停止", rgb(0xc92a2a), rgb(0xe8590c), "send-stop")
+    } else {
+        ("发送 ⏎", rgb(0x3b5bdb), rgb(0x4c6ef5), "send")
+    };
     div()
-        .id("stop")
+        .id(id)
         .rounded_md()
-        .px_3()
+        .px_4()
         .py_2()
-        .bg(rgb(0xc92a2a))
-        .hover(|s| s.bg(rgb(0xe8590c)))
+        .bg(bg)
+        .hover(|s| s.bg(hover))
         .text_sm()
         .text_color(rgb(0xffffff))
-        .child("■ 停止")
-        .on_click(cx.listener(move |this, _ev, _window, cx| {
-            this.state.update(cx, |s, _cx| s.stop_agent(task_id));
+        .child(label)
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            if running {
+                this.state.update(cx, |s, _cx| s.stop_agent(task_id));
+            } else {
+                this.submit_agent(window, cx);
+            }
             cx.notify();
         }))
         .into_any_element()
@@ -1164,9 +1424,14 @@ fn activity_panel(activity: &[ActivityEntry], running_since: Option<std::time::I
         .p_2()
         .px_3()
         .gap_1()
+        // 高度封顶 + 内部滚动：长工具结果/日志只在本面板内滚动，
+        // 绝不撑开遮挡下方消息流与输入框（max_h 200px ≈ 8~10 行）。
+        .max_h(px(200.))
+        .id("activity-scroll")
+        .overflow_y_scroll()
         .flex()
         .flex_col()
-        // 当前步骤行：转圈 + 文本 + 计时
+        // 当前步骤行：转圈 + 文本 + 计时（长文本自然换行，完整保留）
         .child(
             div()
                 .flex()
@@ -1174,6 +1439,7 @@ fn activity_panel(activity: &[ActivityEntry], running_since: Option<std::time::I
                 .gap_2()
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_sm()
                         .text_color(rgb(0x7aa2f7))
                         // 重复动画驱动转圈字符轮换（1s 一圈）
@@ -1191,6 +1457,8 @@ fn activity_panel(activity: &[ActivityEntry], running_since: Option<std::time::I
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
                         .text_sm()
                         .text_color(rgb(0xc0c8e0))
                         .child(
@@ -1201,12 +1469,14 @@ fn activity_panel(activity: &[ActivityEntry], running_since: Option<std::time::I
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(rgb(0x666680))
                         .child(format!("{elapsed}s")),
                 ),
         )
-        // 历史流水（最多展示最近 6 条，太长淡出即可）
+        // 历史流水：与当前步骤行共用外层滚动容器，不再嵌套滚动或截断，
+        // 全部保留（AppState 已限制最多 50 条），可滚动查看完整内容。
         .when(!history.is_empty(), |flow| {
             flow.child(
                 div()
@@ -1214,10 +1484,7 @@ fn activity_panel(activity: &[ActivityEntry], running_since: Option<std::time::I
                     .flex_col()
                     .gap_0p5()
                     .mt_1()
-                    .max_h(px(120.))
-                    .id("activity-history")
-                    .overflow_y_scroll()
-                    .children(history.iter().rev().take(6).map(|e| {
+                    .children(history.iter().rev().map(|e| {
                         div()
                             .flex()
                             .gap_2()
@@ -1225,13 +1492,7 @@ fn activity_panel(activity: &[ActivityEntry], running_since: Option<std::time::I
                             .font_family("Menlo")
                             .text_color(rgb(0x8888a0))
                             .child(div().w(px(16.)).flex_shrink_0().child(e.icon.clone()))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .child(e.text.clone()),
-                            )
+                            .child(div().min_w_0().flex_1().child(e.text.clone()))
                     })),
             )
         })

@@ -6,9 +6,22 @@ The agent-orchestration capability documents the published behavior for users an
 
 ## Requirements
 
+### Requirement: 执行模式（快速 / 自动 / 极致）
+
+GUI SHALL 在输入框左下角提供执行模式下拉（`fast` 快速 / `auto` 自动 / `extreme` 极致），默认 `auto`；模式按任务持久（tasks 表 `execution_mode` 列，旧库默认 `auto`），按消息经 `ChatRequest.execution_mode` 透传，运行中切换仅对下一条消息生效，不重建会话。
+
+图结构 SHALL 保持恒定（入口边恒为 `START → router`）：`fast` / `extreme` 由 `router` 节点内短路产出对应 `mode`，不调用判定 LLM，也不改变图拓扑。
+
+- **WHEN** 执行模式为 `fast`
+- **THEN** `router` 节点直接产出 `mode=react`，不发判定 LLM 请求，仍发 `router_decision`（`mode=react`，reason 标注用户选择「快速」），随后 `router → react_direct → deliver`
+- **WHEN** 执行模式为 `extreme`
+- **THEN** `router` 节点直接产出 `mode=plan`，不发判定 LLM 请求，仍发 `router_decision`（`mode=plan`，reason 标注用户选择「极致」），随后 `router → planner`
+- **WHEN** 执行模式为 `auto` 或未知值
+- **THEN** `router` 节点按下方路由规则判定
+
 ### Requirement: 双模式路由与兜底
 
-Python harness SHALL 通过外层 LangGraph `StateGraph` 的 `router` 节点对每条请求做结构化模式判定（`react` | `plan`），并以 `router_decision` 事件上报；JSON 解析失败或异常 SHALL 兜底为 `react` 直接执行。
+在 `auto` 模式下，Python harness SHALL 通过外层 LangGraph `StateGraph` 的 `router` 节点对每条请求做结构化模式判定（`react` | `plan`），并以 `router_decision` 事件上报；JSON 解析失败或异常 SHALL 兜底为 `react` 直接执行。
 
 #### Scenario: 简单任务直接执行
 
@@ -53,7 +66,7 @@ Python harness SHALL 通过外层 LangGraph `StateGraph` 的 `router` 节点对�
 
 ### Requirement: Rust 协议与 GUI Info 行呈现
 
-Rust `HarnessEvent` SHALL 解析 4 个编排事件并携带 `mode`/`plan`/`sub_id`/`status`/`result_summary`/`gaps`/`rounds_left` 字段；GUI SHALL 将其渲染为最小 Info 行。
+Rust `HarnessEvent` SHALL 解析 4 个编排事件并携带 `mode`/`reason`/`plan`/`sub_id`/`status`/`result_summary`/`gaps`/`rounds_left` 字段；GUI SHALL 将其渲染为最小 Info 行（含 `router_decision.reason`，跳过路由时展示用户所选模式）。
 
 #### Scenario: 事件流端到端呈现
 

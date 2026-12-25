@@ -28,6 +28,27 @@ pub struct Config {
     /// Python 侧 web_search 每次工具调用直接读该字段，因此 GUI 保存后立即生效。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search_level: Option<String>,
+    /// LangSmith 追踪配置（Developer 免费档；None = 未配置过）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub langsmith: Option<LangSmithConfig>,
+}
+
+/// LangSmith 追踪配置：GUI 设置窗口写入，Python harness 每次请求前读盘注入环境变量。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct LangSmithConfig {
+    /// 是否启用追踪（false = 不注入 LANGSMITH_TRACING，langchain 不上报）。
+    #[serde(default)]
+    pub enabled: bool,
+    /// LangSmith API key（lsv2_…，明文本地保存；文件权限 0600）。
+    #[serde(default)]
+    pub api_key: String,
+}
+
+impl LangSmithConfig {
+    /// 有效启用状态：开关打开且 key 非空才追踪（key 缺失视为未启用）。
+    pub fn effective_enabled(&self) -> bool {
+        self.enabled && !self.api_key.trim().is_empty()
+    }
 }
 
 /// 联网搜索强度的合法档位（顺序即 GUI 展示顺序）。
@@ -299,6 +320,10 @@ mod tests {
             model: None,
             servers,
             web_search_level: Some("standard".to_string()),
+            langsmith: Some(LangSmithConfig {
+                enabled: true,
+                api_key: "lsv2_test".to_string(),
+            }),
         }
     }
 
@@ -426,6 +451,45 @@ api_key = "old-key"
         assert_eq!(normalize_web_search_level(Some("standard")), "standard");
         assert_eq!(normalize_web_search_level(Some(" DEEP ")), "deep");
         assert_eq!(normalize_web_search_level(Some("bogus")), "fast");
+    }
+
+    #[test]
+    fn langsmith_roundtrips_and_effective_enabled() {
+        // 完整配置往返。
+        let cfg = sample_config();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("[langsmith]"));
+        let parsed: Config = toml::from_str::<Config>(&text).unwrap();
+        let ls = parsed.langsmith.unwrap();
+        assert!(ls.enabled);
+        assert_eq!(ls.api_key, "lsv2_test");
+        assert!(ls.effective_enabled());
+
+        // 开关开但 key 为空：不视为启用。
+        let empty_key = LangSmithConfig {
+            enabled: true,
+            api_key: "  ".to_string(),
+        };
+        assert!(!empty_key.effective_enabled());
+
+        // key 有但开关关：不启用。
+        let disabled = LangSmithConfig {
+            enabled: false,
+            api_key: "lsv2_x".to_string(),
+        };
+        assert!(!disabled.effective_enabled());
+
+        // 旧配置无 [langsmith] 段：解析为 None，不写盘。
+        let legacy = sample_config();
+        let text = toml::to_string_pretty(&{
+            let mut c = legacy;
+            c.langsmith = None;
+            c
+        })
+        .unwrap();
+        assert!(!text.contains("langsmith"), "缺省不写盘");
+        let parsed: Config = toml::from_str::<Config>(&text).unwrap();
+        assert!(parsed.langsmith.is_none());
     }
 
     #[test]
