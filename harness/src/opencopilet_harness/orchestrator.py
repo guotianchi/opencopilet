@@ -465,7 +465,8 @@ def run_orchestration(req: ChatRequest, bridge: Any, checkpointer: Any) -> str:
     # 与 run_streaming 的检查点语义保持一致）。
     check_cancelled(req.id)
     app = g.compile(checkpointer=None)
-    config: RunnableConfig = {"recursion_limit": 50}
+    # 外层图每轮仅约 8-10 步，与内层 deepagents 对齐留足余量。
+    config: RunnableConfig = {"recursion_limit": 9999}
     if req.task_id is not None:
         config["configurable"] = {"thread_id": str(req.task_id)}
 

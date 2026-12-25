@@ -16,6 +16,7 @@ import threading
 from .cancellation import TurnCancelled, check_cancelled, clear, event_for, request_cancel
 from .confirm import ConfirmBridge
 from .langsmith_config import apply_from_config
+from . import skills as skill_market
 from .orchestrator import run_orchestration
 from .protocol import decode_line, event_error, result_err, result_ok
 
@@ -48,6 +49,28 @@ def _handle_manage(req, storage) -> str:
         return result_ok(req.id, {"updated": ok})
     if req.action == "task.messages":
         return result_ok(req.id, storage.load_messages(int(payload.get("id", 0))))
+    if req.action == "skill.list":
+        return result_ok(req.id, skill_market.list_installed())
+    if req.action == "skill.search":
+        try:
+            return result_ok(req.id, skill_market.search(str(payload.get("query", ""))))
+        except Exception as e:  # noqa: BLE001
+            return result_err(req.id, str(e))
+    if req.action == "skill.install":
+        try:
+            res = skill_market.install(
+                str(payload.get("repo", "")), str(payload.get("skill", ""))
+            )
+        except Exception as e:  # noqa: BLE001
+            res = {"ok": False, "error": str(e)}
+        if res.get("ok"):
+            return result_ok(req.id, res)
+        return result_err(req.id, str(res.get("error", "安装失败")))
+    if req.action == "skill.uninstall":
+        res = skill_market.uninstall(str(payload.get("name", "")))
+        if res.get("ok"):
+            return result_ok(req.id, res)
+        return result_err(req.id, str(res.get("error", "卸载失败")))
     return result_err(req.id, f"未知管理动作：{req.action}")
 
 
@@ -177,7 +200,11 @@ async def _serve_asyncio() -> int:
             continue
 
         if req.action != "chat":
-            print(_handle_manage(req, storage), flush=True)
+            if req.action.startswith("skill."):
+                raw = await loop.run_in_executor(None, _handle_manage, req, storage)
+            else:
+                raw = _handle_manage(req, storage)
+            print(raw, flush=True)
             continue
         event_for(req.id)  # 预建取消标志：cancel 先于/并发于执行开始也生效
         # 每次收 chat 请求前重新读盘注入：GUI 改配置后下一次请求即生效（热生效）。

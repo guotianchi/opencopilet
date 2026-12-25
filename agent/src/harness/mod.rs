@@ -14,6 +14,9 @@ pub use protocol::{
     StopConditions,
 };
 pub use service::{EventPoll, HarnessService};
-pub use storage_client::{task_create, task_delete, task_list, task_messages, task_set_model,
-    TaskInfo, TaskMessage};
+pub use storage_client::{
+    skill_install, skill_list, skill_search, skill_uninstall, task_create, task_delete, task_list,
+    task_messages, task_set_model, SkillEntry, SkillSearchItem, SkillSearchResult, TaskInfo,
+    TaskMessage,
+};
 pub use subprocess::{harness_dir, HarnessSubprocess};

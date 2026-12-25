@@ -191,7 +191,11 @@ def run_streaming(
     中间结果不在聊天区展示）。
     """
     messages = [{"role": m.role, "content": m.content} for m in req.messages]
-    config: dict[str, Any] = {"recursion_limit": max(4, int(req.stop.max_rounds) * 2)}
+    # 对齐 deepagents 编译图时绑定的 recursion_limit=9999：
+    # 之前按 max_rounds*2（默认 100）会在复杂任务的长工具循环里触发
+    # GraphRecursionError，且显式 config 会覆盖 deepagents 的 9999。
+    # 停止条件仍由用户「停止」按钮与 LLM 自然收敛控制。
+    config: dict[str, Any] = {"recursion_limit": 9999}
     if req.task_id is not None:
         # 持久会话：线程 = task_id，checkpointer 保存完整状态供 task.messages 回放
         config["configurable"] = {"thread_id": str(req.task_id)}

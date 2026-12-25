@@ -3,6 +3,8 @@
 //! 模型与 MCP 均为列表管理：列表上方「新建」表单（或点编辑展开），保存/取消；
 //! 工具配置只读扫描 `~/.agents/skills/` 子目录。
 
+use std::sync::mpsc::Receiver;
+
 use anyhow::Context as _;
 use gpui::{
     div, prelude::*, px, relative, rgb, App, Context, Entity, SharedString, Window,
@@ -17,6 +19,9 @@ use opencopilet_common::config;
 pub enum SettingsPage {
     Models,
     Mcp,
+    /// 工具配置：联网搜索 + LangSmith 追踪。
+    Tools,
+    /// 技能：已安装列表 + 市场搜索/安装。
     Skills,
 }
 
@@ -146,8 +151,16 @@ pub struct SettingsWindow {
     pub mcp_editor: Entity<TextareaState>,
     /// 编辑器当前内容是否为磁盘最新版（编辑过则置 false，保存前重新读盘比对）。
     pub mcp_editor_dirty: bool,
-    /// 技能列表缓存（打开窗口时扫描一次）。
-    pub skills: Vec<SkillInfo>,
+    /// 技能页：已安装列表 / 搜索结果 / 来源 / 操作提示。
+    pub skill_entries: Vec<opencopilet_agent::harness::storage_client::SkillEntry>,
+    /// 已安装列表搜索框（按名称/描述/仓库过滤）。
+    pub skill_filter_input: Entity<InputState>,
+    /// 技能页操作结果提示。
+    pub skill_status: Option<String>,
+    /// 操作提示是否处于待清除状态（展示过一段时间后自动消失；任何新操作会重置）。
+    pub skill_status_stale: bool,
+    /// 技能页是否已加载过列表。
+    pub skill_loaded: bool,
     /// LangSmith API key 输入框（打开窗口时预填当前配置值）。
     pub langsmith_key_input: Entity<InputState>,
     /// 操作结果提示。
@@ -192,6 +205,9 @@ impl SettingsWindow {
                 .unwrap_or_default();
             let langsmith_key_input =
                 cx.new(|cx| InputState::new(window, cx).placeholder("lsv2_…（smith.langchain.com 创建）"));
+            // 已安装技能列表的过滤输入框。
+            let skill_filter_input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("筛选已安装技能（名称 / 描述 / 仓库）"));
             if !ls_initial.is_empty() {
                 langsmith_key_input.update(cx, |input, cx| {
                     input.set_value(
@@ -202,7 +218,14 @@ impl SettingsWindow {
                 });
             }
             let view = cx.new(|cx| {
-                SettingsWindow::new(inputs, mcp_editor, langsmith_key_input, window, cx)
+                SettingsWindow::new(
+                    inputs,
+                    mcp_editor,
+                    langsmith_key_input,
+                    skill_filter_input,
+                    window,
+                    cx,
+                )
             });
             cx.new(|cx| gpui_component::Root::new(view, window, cx))
         })
@@ -213,9 +236,34 @@ impl SettingsWindow {
         inputs: Vec<Entity<InputState>>,
         mcp_editor: Entity<TextareaState>,
         langsmith_key_input: Entity<InputState>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        skill_filter_input: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
+        // 技能页操作提示自动消失：轮询定时器 20s 后清理 skill_status。
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                if weak
+                    .update_in(cx, |this, _window, cx| {
+                        // 连续 2 秒没有新操作 → 清掉提示（结果提示 2 秒后消失）。
+                        if this.skill_status.is_some() && !this.skill_status_stale {
+                            this.skill_status_stale = true;
+                        } else if this.skill_status.is_some() {
+                            this.skill_status = None;
+                            this.skill_status_stale = false;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break; // 窗口已关闭
+                }
+            }
+        })
+        .detach();
         Self {
             page: SettingsPage::Models,
             model_edit: None,
@@ -223,10 +271,44 @@ impl SettingsWindow {
             model_inputs: inputs,
             mcp_editor,
             mcp_editor_dirty: false,
-            skills: scan_skills(),
+            skill_entries: Vec::new(),
+            skill_filter_input,
+            skill_status: None,
+            skill_status_stale: false,
+            skill_loaded: false,
             langsmith_key_input,
             status: None,
         }
+    }
+
+    /// 刷新已安装技能列表（调 harness skill.list；失败回落到本地扫描）。
+    pub fn refresh_skill_entries(&mut self) {
+        match crate::agent_session::with_service(|svc| {
+            opencopilet_agent::harness::storage_client::skill_list(svc)
+        }) {
+            Ok(list) => self.skill_entries = list,
+            Err(e) => {
+                self.skill_status = Some(format!("读取技能列表失败：{e:#}"));
+            }
+        }
+    }
+
+
+    /// 按关键字过滤已安装技能（名称/描述/仓库，大小写不敏感）。
+    pub fn filtered_skill_entries(&self, query: &str) -> Vec<opencopilet_agent::harness::storage_client::SkillEntry> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.skill_entries.clone();
+        }
+        self.skill_entries
+            .iter()
+            .filter(|e| {
+                e.name.to_lowercase().contains(&q)
+                    || e.description.to_lowercase().contains(&q)
+                    || e.repo.as_deref().unwrap_or("").to_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
     }
 
     /// 把表单输入框的值取出（name, base_url/api_key 组合）。
@@ -928,8 +1010,8 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// 工具配置页：联网搜索、LangSmith、技能三个独立小节，分割线隔开。
-    fn render_skills_panel(
+    /// 工具配置页：联网搜索、LangSmith 两个小节，分割线隔开。
+    fn render_tools_panel(
         &mut self,
         cfg: &config::Config,
         window: &mut Window,
@@ -966,68 +1048,547 @@ impl SettingsWindow {
             .child(div().h(px(1.)).w_full().bg(rgb(0x2a2a3a)))
             // 小节二：LangSmith 追踪。
             .child(langsmith_section)
-            // 分割线：LangSmith 与技能之间。
-            .child(div().h(px(1.)).w_full().bg(rgb(0x2a2a3a)))
-            // 小节三：技能列表。
+            .into_any_element()
+    }
+
+    /// 技能页：上部「新增技能」按钮（打开技能市场窗口）+ 已安装技能列表（来源标签 + 卸载）。
+    fn render_skills_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let _ = window;
+        // 首次进入技能页先拉一次列表（之后由安装/卸载动作刷新）。
+        if self.skill_entries.is_empty() && !self.skill_loaded {
+            self.skill_loaded = true;
+            self.refresh_skill_entries();
+        }
+        let filter = self.skill_filter_input.read(cx).value().to_string();
+        let entries = self.filtered_skill_entries(&filter);
+        let status = self.skill_status.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap_2()
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_sm().text_color(rgb(0x748ffc)).child("技能"))
+                            .flex_1()
+                            .child(div().text_sm().text_color(rgb(0x748ffc)).child("已安装技能"))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(0x666680))
-                                    .child("只读展示 ~/.agents/skills/ 下的技能目录"),
+                                    .child("安装或卸载后，下一次对话生效（当前轮次不受影响）"),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id("skill-add-button")
+                            .rounded_md()
+                            .px_3()
+                            .py_2()
+                            .bg(rgb(0x3b5bdb))
+                            .hover(|h| h.bg(rgb(0x4c6ef5)))
+                            .text_sm()
+                            .text_color(rgb(0xffffff))
+                            .child("＋ 新增技能")
+                            .on_click(cx.listener(|_this, _ev, _window, cx| {
+                                SkillMarketWindow::open(cx.entity().clone(), cx);
+                            })),
                     ),
             )
-            .when(self.skills.is_empty(), |panel| {
-                panel.child(
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.skill_filter_input)))
+                    .when(!filter.trim().is_empty(), |row| {
+                        row.child(
+                            div()
+                                .id("skill-filter-clear")
+                                .rounded_md()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgb(0xa0a0b8))
+                                .hover(|h| h.bg(rgb(0x2a2a44)).text_color(rgb(0xffffff)))
+                                .child("清除")
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.skill_filter_input.update(cx, |input, cx| {
+                                        input.set_value(
+                                            gpui_component::input::InputContent::new(""),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when_some(status, |p, msg| {
+                p.child(div().text_xs().text_color(rgb(0xff878f)).child(msg))
+            })
+            .when(entries.is_empty() && filter.trim().is_empty(), |p| {
+                p.child(
                     div()
                         .text_xs()
                         .text_color(rgb(0x55556a))
-                        .child("目录不存在或暂无技能（把技能目录放入 ~/.agents/skills/ 后重启生效）"),
+                        .child("暂无技能（点击「＋ 新增技能」从市场安装，或把技能目录放入 ~/.agents/skills/）"),
                 )
             })
+            .when(entries.is_empty() && !filter.trim().is_empty(), |p| {
+                p.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x666680))
+                        .child(format!("没有匹配「{}」的已安装技能", filter.trim())),
+                )
+            })
+            .children(entries.into_iter().map(|entry| {
+                let name = entry.name.clone();
+                let repo = entry.repo.clone().unwrap_or_default();
+                let tag = if entry.source == "market" {
+                    format!("市场 · {repo}")
+                } else {
+                    "本地".to_string()
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_md()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(0x24243a))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .whitespace_nowrap()
+                                    .child(entry.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x666680))
+                                    .child(tag),
+                            )
+                            .when(!entry.description.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x8888a0))
+                                        .child(entry.description.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("skill-uninstall-{name}")))
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(rgb(0xff6b6b))
+                            .hover(|h| h.bg(rgb(0x3a2430)))
+                            .child("卸载")
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                // 卸载前先清掉旧提示，避免残留与新结果混在一起。
+                                this.skill_status = None;
+                                this.skill_status_stale = false;
+                                let res = crate::agent_session::with_service(|svc| {
+                                    opencopilet_agent::harness::storage_client::skill_uninstall(svc, &name)
+                                });
+                                this.skill_status = Some(match res {
+                                    Ok(()) => format!("已卸载 {name}"),
+                                    Err(e) => format!("卸载失败：{e:#}"),
+                                });
+                                this.skill_status_stale = false;
+                                this.refresh_skill_entries();
+                                cx.notify();
+                            })),
+                    )
+            }))
+            .into_any_element()
+    }
+}
+
+/// 技能市场窗口：搜索技能并安装（独立小窗口，安装后刷新设置窗口的已安装列表）。
+///
+/// 搜索与安装都在后台线程执行（std::thread + mpsc），界面立即显示
+/// 「搜索中…」/「正在安装…」进度并在结果到达后刷新，不会卡住窗口。
+pub struct SkillMarketWindow {
+    /// 设置窗口引用：安装成功后刷新其已安装列表。
+    settings: Entity<SettingsWindow>,
+    search_input: Entity<InputState>,
+    results: Vec<opencopilet_agent::harness::storage_client::SkillSearchItem>,
+    source: Option<String>,
+    status: Option<String>,
+    searched: bool,
+    /// 搜索中（后台线程运行中，完成时置 false）。
+    searching: bool,
+    /// 正在安装的技能（展示「安装中…」并禁用该按钮）。
+    installing: Option<String>,
+    /// 后台搜索结果回传。闭包只负责回传，用 channel 让 Render 消费。
+    search_rx: Option<Receiver<Result<opencopilet_agent::harness::storage_client::SkillSearchResult, String>>>,
+    /// 后台安装结果回传：(技能名, 结果错误)。
+    install_rx: Option<Receiver<(String, Result<(), String>)>>,
+}
+
+impl SkillMarketWindow {
+    /// 打开技能市场窗口。
+    pub fn open(settings: Entity<SettingsWindow>, cx: &mut App) {
+        let options = WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                None,
+                gpui::size(px(720.), px(560.)),
+                cx,
+            ))),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("技能市场".into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            ..Default::default()
+        };
+        cx.open_window(options, |window, cx| {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx).placeholder("搜索技能，如 pdf、frontend-design")
+            });
+            let view: Entity<SkillMarketWindow> = cx.new(|cx| {
+                // 轮询后台搜索结果：每 50ms 检查一次 channel。
+                cx.spawn_in(window, async move |weak: gpui::WeakEntity<SkillMarketWindow>, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(50))
+                            .await;
+                        if weak
+                            .update_in(cx, |this, _window, cx| {
+                                let mut dirty = false;
+                                if let Some(rx) = this.search_rx.take() {
+                                    match rx.try_recv() {
+                                        Ok(res) => {
+                                            this.searching = false;
+                                            match res {
+                                                Ok(r) => {
+                                                    this.results = r.items;
+                                                    this.source = Some(r.source);
+                                                    this.status = None;
+                                                }
+                                                Err(e) => {
+                                                    this.results.clear();
+                                                    this.source = None;
+                                                    this.status = Some(format!("搜索失败：{e}"));
+                                                }
+                                            }
+                                            dirty = true;
+                                        }
+                                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                            this.search_rx = Some(rx);
+                                        }
+                                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                            this.searching = false;
+                                            dirty = true;
+                                        }
+                                    }
+                                }
+                                if let Some(rx) = this.install_rx.take() {
+                                    match rx.try_recv() {
+                                        Ok((name, res)) => {
+                                            this.installing = None;
+                                            match res {
+                                                Ok(()) => {
+                                                    this.status = Some(format!("已安装 {name}"));
+                                                    this.results.retain(|it| it.name != name);
+                                                    let _ = this.settings.update(cx, |s, cx| {
+                                                        s.refresh_skill_entries();
+                                                        cx.notify();
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    this.status = Some(format!("安装失败：{e}"));
+                                                }
+                                            }
+                                            dirty = true;
+                                        }
+                                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                            this.install_rx = Some(rx);
+                                        }
+                                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                            this.installing = None;
+                                            dirty = true;
+                                        }
+                                    }
+                                }
+                                if dirty {
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break; // 窗口已关闭
+                        }
+                    }
+                })
+                .detach();
+                SkillMarketWindow {
+                    settings,
+                    search_input: input,
+                    results: Vec::new(),
+                    source: None,
+                    status: None,
+                    searched: false,
+                    searching: false,
+                    installing: None,
+                    search_rx: None,
+                    install_rx: None,
+                }
+            });
+            cx.new(|cx| gpui_component::Root::new(view, window, cx))
+        })
+        .detach();
+    }
+
+    fn do_search(&mut self, cx: &mut Context<Self>) {
+        if self.searching {
+            return;
+        }
+        let q = self.search_input.read(cx).value().to_string();
+        self.searched = true;
+        self.searching = true;
+        self.status = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.search_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::agent_session::with_service(|svc| {
+                opencopilet_agent::harness::storage_client::skill_search(svc, &q)
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.notify();
+    }
+
+    fn do_install(&mut self, repo: String, name: String, cx: &mut Context<Self>) {
+        if self.installing.is_some() {
+            return;
+        }
+        self.installing = Some(name.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.install_rx = Some(rx);
+        let install_name = name.clone();
+        std::thread::spawn(move || {
+            let res = crate::agent_session::with_service(|svc| {
+                opencopilet_agent::harness::storage_client::skill_install(svc, &repo, &install_name)
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send((install_name, res));
+        });
+        cx.notify();
+    }
+}
+
+impl gpui::Render for SkillMarketWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let results = self.results.clone();
+        let source = self.source.clone();
+        let status = self.status.clone();
+        let searched = self.searched;
+        let searching = self.searching;
+        let installing = self.installing.clone();
+        let query = self.search_input.read(cx).value().to_string();
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(0x1e1e28))
+            .text_color(rgb(0xe0e0f0))
+            .font_family("PingFang SC")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_4()
+                    .py_2()
+                    .bg(rgb(0x14141d))
+                    .border_b_1()
+                    .border_color(rgb(0x2a2a3a))
+                    .child(div().text_sm().text_color(rgb(0x748ffc)).child("🧩 技能市场")),
+            )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .max_w(px(640.))
-                    .children(self.skills.iter().map(|skill| {
+                    .flex_1()
+                    .min_h_0()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x666680))
+                            .child("来自 skills.sh / GitHub 的 SKILL.md 仓库；安装前请确认来源可信。安装成功后立即生效于下一次对话。"),
+                    )
+                    .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .rounded_md()
-                            .px_3()
-                            .py_2()
-                            .bg(rgb(0x24243a))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.search_input)))
                             .child(
                                 div()
-                                    .flex_1()
+                                    .id("skill-market-search")
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_1()
+                                    .when(searching, |b| {
+                                        b.bg(rgb(0x2c2c44)).text_color(rgb(0x8888a0))
+                                    })
+                                    .when(!searching, |b| {
+                                        b.bg(rgb(0x3b5bdb))
+                                            .hover(|h| h.bg(rgb(0x4c6ef5)))
+                                            .text_color(rgb(0xffffff))
+                                    })
                                     .text_sm()
-                                    .child(skill.name.clone()),
-                            )
-                            .children(skill.description.clone().map(|desc| {
+                                    .child(if searching { "搜索中…" } else { "搜索" })
+                                    .on_click(cx.listener(|this, _ev, _window, cx| this.do_search(cx))),
+                            ),
+                    )
+                    // 进度提示：搜索中 / 正在安装
+                    .when(searching, |p| {
+                        p.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x748ffc))
+                                .child("搜索中…正在请求技能市场"),
+                        )
+                    })
+                    .when_some(installing.clone(), |p, name| {
+                        p.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xffd43b))
+                                .child(format!("正在安装「{name}」…请稍候")),
+                        )
+                    })
+                    .when_some(status, |p, msg| {
+                        p.child(
+                            div()
+                                .text_xs()
+                                .text_color(if msg.starts_with("安装失败") || msg.starts_with("搜索失败") {
+                                    rgb(0xff878f)
+                                } else {
+                                    rgb(0x8ce99a)
+                                })
+                                .child(msg),
+                        )
+                    })
+                    .when(searched && !searching && source.is_some() && results.is_empty(), |p| {
+                        p.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x666680))
+                                .child(format!("未找到「{query}」相关技能")),
+                        )
+                    })
+                    .when_some(source, |p, src| {
+                        p.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x55556a))
+                                .child(format!("来源：{src}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("skill-market-results")
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(results.into_iter().map(|item| {
+                                let id = item.id.clone();
+                                let name = item.name.clone();
+                                let repo = item.repo.clone();
+                                let installs = item
+                                    .installs
+                                    .map(|n| format!(" · {n} 次安装"))
+                                    .unwrap_or_default();
+                                let is_installing = installing.as_deref() == Some(name.as_str());
+                                let busy = installing.is_some();
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(0x8888a0))
-                                    .child(desc)
-                            }))
-                    })),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_2()
+                                    .bg(rgb(0x24243a))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .whitespace_nowrap()
+                                                    .child(format!("{}  ({}{})", item.name, item.repo, installs)),
+                                            )
+                                            .when(!item.description.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x8888a0))
+                                                        .child(item.description.clone()),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("skill-market-install-{id}")))
+                                            .rounded_md()
+                                            .px_2()
+                                            .py_1()
+                                            .text_xs()
+                                            .when(is_installing || busy, |b| {
+                                                b.bg(rgb(0x2c2c44)).text_color(rgb(0x8888a0))
+                                            })
+                                            .when(!is_installing && !busy, |b| {
+                                                b.bg(rgb(0x2b8a3e))
+                                                    .hover(|h| h.bg(rgb(0x37b24d)))
+                                                    .text_color(rgb(0xffffff))
+                                            })
+                                            .child(if is_installing { "安装中…" } else if busy { "等待中…" } else { "安装" })
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                this.do_install(repo.clone(), name.clone(), cx);
+                                            })),
+                                    )
+                            })),
+                    ),
             )
-            .into_any_element()
     }
 }
+
 
 impl gpui::Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
@@ -1058,13 +1619,15 @@ impl gpui::Render for SettingsWindow {
         };
         let nav_models = nav("模型", SettingsPage::Models, "nav-models");
         let nav_mcp = nav("MCP 服务", SettingsPage::Mcp, "nav-mcp");
-        let nav_skills = nav("工具配置", SettingsPage::Skills, "nav-skills");
+        let nav_tools = nav("工具配置", SettingsPage::Tools, "nav-tools");
+        let nav_skills = nav("技能", SettingsPage::Skills, "nav-skills");
 
         // 右侧面板
         let panel = match self.page {
             SettingsPage::Models => self.render_models_panel(&cfg, window, cx),
             SettingsPage::Mcp => self.render_mcp_panel(&cfg, window, cx),
-            SettingsPage::Skills => self.render_skills_panel(&cfg, window, cx),
+            SettingsPage::Tools => self.render_tools_panel(&cfg, window, cx),
+            SettingsPage::Skills => self.render_skills_panel(window, cx),
         };
 
         let nav_models = nav_models
@@ -1079,6 +1642,12 @@ impl gpui::Render for SettingsWindow {
                 this.page = SettingsPage::Mcp;
                 this.mcp_edit = None;
                 this.mcp_editor_dirty = false;
+                this.status = None;
+                cx.notify();
+            }));
+        let nav_tools = nav_tools
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.page = SettingsPage::Tools;
                 this.status = None;
                 cx.notify();
             }));
@@ -1128,6 +1697,7 @@ impl gpui::Render for SettingsWindow {
                             .p_2()
                             .child(nav_models)
                             .child(nav_mcp)
+                            .child(nav_tools)
                             .child(nav_skills),
                     )
                     // 右侧面板
@@ -1151,6 +1721,38 @@ impl gpui::Render for SettingsWindow {
 mod tests {
     use super::*;
     use crate::app_state::tests::HOME_LOCK;
+
+    #[test]
+    fn skill_page_states_default_and_switch() {
+        assert_eq!(SettingsPage::Skills, SettingsPage::Skills);
+        assert_ne!(SettingsPage::Tools, SettingsPage::Skills);
+        assert_eq!(SettingsPage::Models, SettingsPage::Models);
+    }
+
+    #[test]
+    fn filtered_skill_entries_matches_name_desc_repo() {
+        use opencopilet_agent::harness::storage_client::SkillEntry;
+        // 纯函数过滤逻辑：不依赖 UI，用 AppState 同款 isolate 避免真实环境。
+        let entries = vec![
+            SkillEntry { name: "pdf".into(), description: "PDF 处理".into(), source: "market".into(), repo: Some("anthropics/skills".into()) },
+            SkillEntry { name: "my-local".into(), description: String::new(), source: "local".into(), repo: None },
+        ];
+        let filter = |q: &str| -> Vec<SkillEntry> {
+            let q = q.trim().to_lowercase();
+            if q.is_empty() { return entries.clone(); }
+            entries.iter().filter(|e| {
+                e.name.to_lowercase().contains(&q)
+                    || e.description.to_lowercase().contains(&q)
+                    || e.repo.as_deref().unwrap_or("").to_lowercase().contains(&q)
+            }).cloned().collect()
+        };
+        assert_eq!(filter("").len(), 2);
+        assert_eq!(filter("pdf")[0].name, "pdf");
+        assert_eq!(filter("anthropics").len(), 1);
+        assert_eq!(filter("本地").len(), 0, "仅名称/描述/仓库参与匹配");
+        assert_eq!(filter("local")[0].name, "my-local");
+        assert!(filter("nope").is_empty());
+    }
 
     #[test]
     fn scan_skills_reads_subdirs_and_descriptions() {

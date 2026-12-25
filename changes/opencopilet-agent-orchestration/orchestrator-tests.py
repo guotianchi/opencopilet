@@ -165,4 +165,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert st.get_task(1)["execution_mode"] == "extreme"
     st._conn.close()
 print("PASS 用例8: 旧库迁移、set_mode 校验与 task.set_mode 管理动作")
+
+# ---------- 用例 9：recursion_limit 与 deepagents 对齐为 9999 ----------
+import ast
+for mod in (orch, __import__("opencopilet_harness.agent_factory", fromlist=["run_streaming"])):
+    tree = ast.parse(open(mod.__file__, encoding="utf-8").read())
+    limits = [ast.literal_eval(v) for node in ast.walk(tree) if isinstance(node, ast.Dict)
+              for k, v in zip(node.keys, node.values)
+              if isinstance(k, ast.Constant) and k.value == "recursion_limit"]
+    assert limits and all(x == 9999 for x in limits), (mod.__name__, limits)
+print("PASS 用例9: 内外层图 recursion_limit 均对齐 deepagents 9999")
 print("ALL ORCHESTRATOR TESTS PASSED")
