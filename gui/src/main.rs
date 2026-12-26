@@ -20,7 +20,10 @@ use gpui_component::{Theme, ThemeMode};
 use gpui_platform::application;
 
 fn main() {
-    application().run(|cx: &mut App| {
+    // 注册 Lucide 图标资产源：Icon 按路径加载 icons/*.svg，不注册则画空白。
+    application()
+        .with_assets(gpui_kit_assets::Assets)
+        .run(|cx: &mut App| {
         // 组件库初始化：主题 / 输入引擎键位 / 弹层宿主。
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
@@ -801,10 +804,7 @@ fn agent_pane(
     let execution_mode = task.execution_mode.clone();
     let messages: Vec<ChatMessage> = task.messages.clone();
     let confirm_summary = s.pending_confirm.as_ref().map(|c| c.summary.clone());
-    let error_banner = s
-        .error_banner
-        .as_ref()
-        .and_then(|(id, msg)| (*id == task_id).then(|| msg.clone()));
+    let error_banner = s.error_banner.get(&task_id).cloned();
 
     // 斜杠命令补全候选：输入以 / 开头时，列出前缀匹配的 skill（名 + 描述）。
     let input_val = agent_input_handle.read(cx).value().to_string();

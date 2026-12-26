@@ -133,9 +133,11 @@ pub struct AppState {
     pub task_agents: std::collections::HashMap<u64, TaskAgent>,
     /// 每任务的本轮取消标志（停止按钮置 true；run_turn 事件边界检查后结束）。
     pub cancel_flags: std::collections::HashMap<u64, Arc<AtomicBool>>,
-    /// 当前任务的最近一次模型/执行错误横幅：(task_id, 诊断文本)。
-    /// 独立于消息流展示，避免被长对话的滚动位置或 Markdown 异步解析遮住。
-    pub error_banner: Option<(u64, String)>,
+    /// 各任务的最近一次模型/执行错误横幅（key = task id，value = 诊断文本）。
+    /// 独立于消息流展示，避免被长对话的滚动位置或 Markdown 异步解析遮住；
+    /// 按任务隔离——截图/渲染只取 active_task 的条目，删除任务时连带移除，
+    /// 避免删任务后新建任务复用 id 又看到旧横幅。
+    pub error_banner: std::collections::HashMap<u64, String>,
     /// 待展示的确认请求（Agent 危险操作；界面渲染按钮，点击后回传）。
     pub pending_confirm: Option<ConfirmRequest>,
     /// 确认请求接收端。
@@ -173,7 +175,7 @@ impl AppState {
             next_id: 1,
             task_agents: Default::default(),
             cancel_flags: Default::default(),
-            error_banner: None,
+            error_banner: Default::default(),
             pending_confirm: None,
             pending_confirm_rx: None,
             agent_answers: None,
@@ -366,6 +368,7 @@ impl AppState {
     pub fn delete_task(&mut self, id: u64) {
         self.task_agents.remove(&id);
         self.cli_outputs.remove(&id);
+        self.error_banner.remove(&id);
         if let Some(pos) = self.tasks.iter().position(|t| t.id == id) {
             self.tasks.remove(pos);
             // 删除的是当前选中：切到同位置的前一个（或新的第一个）。
@@ -475,9 +478,7 @@ impl AppState {
         };
 
         // 新一轮开始：清掉上一轮的红色错误横幅。
-        if self.error_banner.as_ref().is_some_and(|(banner_id, _)| *banner_id == id) {
-            self.error_banner = None;
-        }
+        self.error_banner.remove(&id);
         // 会话不存在则启动；已存在但任务模型已切换则重建会话
         // （会话线程捕获 spawn 时的模型名，不重建会一直用旧模型）。
         let (current_model_name, execution_mode) = self
@@ -572,7 +573,7 @@ impl AppState {
                 };
                 if role == "error" {
                     // 错误横幅独立于消息流：直接展示在对话区顶部。
-                    self.error_banner = Some((task_id, text.clone()));
+                    self.error_banner.insert(task_id, text.clone());
                 }
                 if role == "stream" {
                     // 流式 token：追加到最后一条 assistant 消息（无则新建）。
@@ -869,9 +870,8 @@ pub(crate) mod tests {
             s.tasks[0].messages[1],
             ChatMessage::Info(ref t) if t.contains("出错了")
         ));
-        // 错误横幅与消息独立维护，下一轮发送时清除。
-        assert_eq!(s.error_banner.as_ref().map(|(id, _)| *id), Some(1));
-        assert_eq!(s.error_banner.as_ref().map(|(_, t)| t.as_str()), Some("出错了"));
+        // 错误横幅与消息独立维护，按任务存，下一轮发送时清除。
+        assert_eq!(s.error_banner.get(&1).map(String::as_str), Some("出错了"));
 
         // 确认请求：先收到 pending，再回传结果
         let (ctx, crx) = std::sync::mpsc::channel();
@@ -1014,6 +1014,36 @@ pub(crate) mod tests {
         s.delete_task(3);
         assert_eq!(s.tasks.len(), 0);
         assert_eq!(s.active_task, None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 删除带错误横幅的任务后，横幅必须一并清除；新建任务不继承旧横幅。
+    #[test]
+    fn delete_task_clears_error_banner() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = isolate();
+        let mut s = AppState::new();
+        s.new_task();
+        s.new_task();
+        // 模拟后台会话给任务 2 上报模型错误。
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, String, String)>();
+        tx.send((2, "error".to_string(), "模型不可用".to_string())).unwrap();
+        s.agent_answers = Some(rx);
+        assert!(s.poll_agent());
+        assert!(s.error_banner.contains_key(&2));
+
+        // 删除任务 2：横幅消失；新建任务（id 可能复用）也看不到旧横幅。
+        s.delete_task(2);
+        assert!(!s.error_banner.contains_key(&2));
+        s.new_task();
+        let new_id = s.active_task.unwrap();
+        assert!(!s.error_banner.contains_key(&new_id));
+
+        // 已删除任务的迟到 error 事件也不应写回横幅。
+        tx.send((2, "error".to_string(), "迟到错误".to_string())).unwrap();
+        let _ = s.poll_agent();
+        assert!(!s.error_banner.contains_key(&2));
+
         let _ = std::fs::remove_dir_all(&home);
     }
 }

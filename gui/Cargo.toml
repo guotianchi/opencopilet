@@ -20,6 +20,8 @@ gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }
 # gpui 0.3 核心无输入组件，macOS 上普通打字走 IME 管线（不走 key_down），
 # 自制 on_key_down 输入框收不到字符；用成熟组件库。
 gpui-component = "1.0"
+# Lucide 图标资产（icons/eye.svg 等）：应用必须 .with_assets 注册，否则 SVG 画空白。
+gpui-kit-assets = "1.0"
 serde.workspace = true
 serde_json.workspace = true
 # 设置窗口内直接编辑 config.toml（读盘 + 保存前校验）。

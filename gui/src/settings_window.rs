@@ -7,22 +7,50 @@ use std::sync::mpsc::Receiver;
 
 use anyhow::Context as _;
 use gpui::{
-    div, prelude::*, px, relative, rgb, App, Context, Entity, SharedString, Window,
+    div, prelude::*, px, relative, rgb, App, Context, Entity, Hsla, SharedString, Window,
     WindowOptions,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_component::{ActiveTheme, Icon, IconName};
 
 use opencopilet_common::config;
 
 /// 设置窗口页签。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
+    /// 关于：目录信息列表（配置 / 记忆 / 技能 / 工作区）。
+    About,
     Models,
     Mcp,
     /// 工具配置：联网搜索 + LangSmith 追踪。
     Tools,
     /// 技能：已安装列表 + 市场搜索/安装。
     Skills,
+}
+
+/// 模型表单输入框下标：0=模型名 1=API 根地址 2=API 密钥。
+const API_KEY_INPUT_INDEX: usize = 2;
+
+/// 「关于」页的一条目录信息：显示路径（~ 缩写）+ 说明 + 打开按钮。
+struct AboutDir {
+    /// 展示用路径，~ 代表用户 HOME。
+    display: &'static str,
+    /// 目录说明。
+    description: &'static str,
+    /// 展开方式：固定路径，或运行时取 harness_dir()。
+    kind: AboutDirKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AboutDirKind {
+    /// `~/.config/opencopilet`（配置根：config.toml / mcp.json / sessions.db）。
+    ConfigRoot,
+    /// `~/.config/opencopilet/memory`（DeepAgent 长期记忆 AGENTS.md）。
+    Memory,
+    /// `~/.agents/skills`（技能安装目录，Rust / Python 同源）。
+    Skills,
+    /// DeepAgent 工作区（GUI 模式 = harness/ 目录，serve 子进程 cwd）。
+    Workspace,
 }
 
 /// 一个技能条目（~/.agents/skills/<name>/）。
@@ -192,8 +220,14 @@ impl SettingsWindow {
                 "API 密钥（仅本地保存，0600 权限）",
             ];
             let mut inputs = Vec::new();
-            for model_ph in placeholders {
-                inputs.push(cx.new(|cx| InputState::new(window, cx).placeholder(model_ph)));
+            for (index, model_ph) in placeholders.iter().enumerate() {
+                // 第三个输入框（API 密钥）默认掩码显示，右侧白色眼睛切换明文；
+                // 掩码只影响显示，value() 仍为明文，存取不受影响。
+                let masked = index == API_KEY_INPUT_INDEX;
+                inputs.push(cx.new(|cx| {
+                    let state = InputState::new(window, cx).placeholder(*model_ph);
+                    if masked { state.masked(true) } else { state }
+                }));
             }
             // MCP 配置文件编辑器（进入 MCP 页时才填充内容）。
             let mcp_editor = cx.new(|cx| TextareaState::new(window, cx));
@@ -203,8 +237,13 @@ impl SettingsWindow {
                 .and_then(|c| c.langsmith)
                 .map(|ls| ls.api_key)
                 .unwrap_or_default();
-            let langsmith_key_input =
-                cx.new(|cx| InputState::new(window, cx).placeholder("lsv2_…（smith.langchain.com 创建）"));
+            let langsmith_key_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("lsv2_…（smith.langchain.com 创建）")
+                    // 默认掩码：界面以 • 显示，点击右侧眼睛按钮切换明文；
+                    // 掩码只影响显示，value() 仍为明文，存取不受影响。
+                    .masked(true)
+            });
             // 已安装技能列表的过滤输入框。
             let skill_filter_input =
                 cx.new(|cx| InputState::new(window, cx).placeholder("筛选已安装技能（名称 / 描述 / 仓库）"));
@@ -265,7 +304,8 @@ impl SettingsWindow {
         })
         .detach();
         Self {
-            page: SettingsPage::Models,
+            // 默认打开「关于」页：目录信息总览。
+            page: SettingsPage::About,
             model_edit: None,
             mcp_edit: None,
             model_inputs: inputs,
@@ -417,9 +457,19 @@ impl SettingsWindow {
                 .flex_col()
                 .gap_2()
                 .max_w(px(640.))
-                .children(self.model_inputs.iter().map(|input| {
-                    div()
-                        .child(Input::new(input))
+                .children(self.model_inputs.iter().enumerate().map(|(index, input)| {
+                    // 第三个输入框（index 2）是 API 密钥：掩码输入 + 右侧白色眼睛切换。
+                    if index == API_KEY_INPUT_INDEX {
+                        div().child(
+                            Input::new(input).suffix(Self::mask_eye_suffix(
+                                input,
+                                "model-api-key-toggle-mask",
+                                cx,
+                            )),
+                        )
+                    } else {
+                        div().child(Input::new(input))
+                    }
                 }))
                 .child(
                     div()
@@ -925,6 +975,206 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// 「关于」页的目录信息清单（静态定义，展示顺序即列表顺序）。
+    fn about_dirs() -> &'static [AboutDir] {
+        &[
+            AboutDir {
+                display: "~/.config/opencopilet/",
+                description: "配置根目录：config.toml（模型 / LangSmith / 联网搜索）、mcp.json（MCP 服务）、sessions.db（任务与会话历史 SQLite 库）",
+                kind: AboutDirKind::ConfigRoot,
+            },
+            AboutDir {
+                display: "~/.config/opencopilet/memory/",
+                description: "DeepAgent 长期记忆：AGENTS.md（用户偏好 / 环境约定 / 长期事实，MemoryMiddleware 读写）",
+                kind: AboutDirKind::Memory,
+            },
+            AboutDir {
+                display: "~/.agents/skills/",
+                description: "技能目录：技能市场安装的技能（<名称>/ 子目录），GUI 扫描与 Python 侧加载同源共用",
+                kind: AboutDirKind::Skills,
+            },
+            AboutDir {
+                display: "<仓库>/harness/",
+                description: "DeepAgent 工作区：Agent 的 shell 命令与文件操作在此执行（GUI 模式 serve 子进程的工作目录）",
+                kind: AboutDirKind::Workspace,
+            },
+        ]
+    }
+
+    /// 把 AboutDirKind 解析为真实绝对路径（目录不存在也不创建，打开时再兜底）。
+    fn resolve_about_dir(kind: AboutDirKind) -> std::path::PathBuf {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        match kind {
+            AboutDirKind::ConfigRoot => std::path::PathBuf::from(home)
+                .join(".config")
+                .join("opencopilet"),
+            AboutDirKind::Memory => std::path::PathBuf::from(home)
+                .join(".config")
+                .join("opencopilet")
+                .join("memory"),
+            AboutDirKind::Skills => std::path::PathBuf::from(home).join(".agents").join("skills"),
+            // 与 agent::harness::harness_dir() 同源：serve 子进程 cwd 即工作区。
+            AboutDirKind::Workspace => opencopilet_agent::harness::harness_dir(),
+        }
+    }
+
+    /// 用系统文件管理器打开目录（macOS `open`，其它平台 `xdg-open`）。
+    /// 目录不存在时先创建（如首次使用尚未生成 memory/）。
+    fn open_dir(path: &std::path::Path) -> std::io::Result<()> {
+        if !path.exists() {
+            std::fs::create_dir_all(path)?;
+        }
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(not(target_os = "macos"))]
+        let opener = "xdg-open";
+        std::process::Command::new(opener).arg(path).spawn().map(|_| ())
+    }
+
+    /// 「关于」页：目录信息列表（路径 + 说明 + 打开按钮）。
+    fn render_about_panel(cx: &mut Context<Self>) -> gpui::AnyElement {
+        let list = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_w(px(680.))
+            .children(Self::about_dirs().iter().map(|dir| {
+                let path = Self::resolve_about_dir(dir.kind);
+                let path_label = path.to_string_lossy().to_string();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x24243a))
+                    // 行 1：真实路径 + 打开按钮；行 2：说明。
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_family("Menlo")
+                                    .text_color(rgb(0xe0e0f0))
+                                    .child(path_label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "open-{}",
+                                        dir.display
+                                    )))
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_1()
+                                    .text_xs()
+                                    .bg(rgb(0x3b5bdb))
+                                    .text_color(rgb(0xffffff))
+                                    .hover(|h| h.bg(rgb(0x4c6ef5)))
+                                    .child("打开")
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        this.status = match Self::open_dir(&path) {
+                                            Ok(()) => Some(format!("已打开 {}", path_label)),
+                                            Err(e) => Some(format!("打开失败：{e}")),
+                                        };
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xa0a0b8))
+                            .child(dir.description),
+                    )
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().text_color(rgb(0x748ffc)).child("目录信息"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x666680))
+                            .child("应用用到的配置与数据目录；点「打开」在文件管理器中查看"),
+                    ),
+            )
+            .child(list)
+            // 版权信息：应用名 + 版本 + 开发者。
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .mt_4()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(rgb(0x2a2a3a))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x55556a))
+                            .child(format!(
+                                "opencopilet-harness v{}",
+                                env!("CARGO_PKG_VERSION")
+                            )),
+                    )
+                    .child(div().text_xs().text_color(rgb(0x55556a)).child("开发者：郭天池")),
+            )
+            .into_any_element()
+    }
+
+    /// 掩码输入框右侧的白色眼睛按钮（suffix）：掩码态睁眼、明文态闭眼，点击切换。
+    ///
+    /// LangSmith key 与模型 API key 共用；图标显式白色覆盖主题继承色，深色面板可辨。
+    /// `id` 需各不相同（gpui 同帧内元素 id 冲突会 panic）。
+    fn mask_eye_suffix(
+        state: &Entity<InputState>,
+        id: &'static str,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let state = state.clone();
+        let masked = state.read(cx).presentation().is_masked();
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .p_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|h| h.bg(cx.theme().secondary.opacity(0.5)))
+            .text_color(rgb(0xffffff))
+            .child(
+                Icon::new(if masked {
+                    IconName::Eye
+                } else {
+                    IconName::EyeOff
+                })
+                .size_4()
+                .text_color(Hsla {
+                    h: 0.,
+                    s: 0.,
+                    l: 1.,
+                    a: 1.,
+                }),
+            )
+            .on_click(move |_ev, window, cx| {
+                state.update(cx, |state, cx| state.toggle_masked(window, cx));
+            })
+            .into_any_element()
+    }
+
     /// LangSmith 追踪小节：开关 + key 输入框 + 保存按钮 + 获取指引。
     ///
     /// 两条保存路径都全量落盘（enabled + key 一起写）：
@@ -960,29 +1210,47 @@ impl SettingsWindow {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    // 开关行：切换 enabled 立即保存（带输入框当前 key）。
+                    // 开关行：切换 enabled 立即保存（带输入框当前 key）；标准小按钮宽度。
+                    // 关闭态用浅灰字+深色底，开启态蓝底白字；悬停保持文字可读。
                     .child(
                         div()
                             .id("langsmith-toggle")
                             .rounded_md()
-                            .px_4()
-                            .py_2()
-                            .text_sm()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
                             .bg(if enabled { rgb(0x3b5bdb) } else { rgb(0x24243a) })
-                            .text_color(if enabled { rgb(0xffffff) } else { rgb(0xa0a0b8) })
-                            .hover(|h| h.bg(rgb(0x2c2c44)))
-                            .child(if enabled { "已启用（点击关闭）" } else { "已关闭（点击开启）" })
+                            .text_color(if enabled { rgb(0xffffff) } else { rgb(0xe0e0f0) })
+                            .hover(|h| {
+                                if enabled {
+                                    h.bg(rgb(0x4c6ef5)).text_color(rgb(0xffffff))
+                                } else {
+                                    h.bg(rgb(0x2c2c44)).text_color(rgb(0xffffff))
+                                }
+                            })
+                            .child(if enabled { "关闭" } else { "开启" })
                             .on_click(cx.listener(move |this, _ev, window, cx| {
                                 this.save_langsmith(!enabled, window, cx);
                             })),
                     )
                     // key 行：输入框 + 独立保存按钮（保存 key 与当前开关态）。
+                    // 输入框默认掩码，右侧内部白色眼睛按钮切换明文显示（存储仍为明文）。
+                    // 用自定义 suffix 而非内置 mask_toggle()：后者按钮色继承主题
+                    // foreground，在深色面板上偏暗难辨；这里显式白色并随掩码态换图标。
                     .child(
                         div()
                             .flex()
+                            .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.langsmith_key_input)))
+                            .child(
+                                Input::new(&self.langsmith_key_input)
+                                    .suffix(Self::mask_eye_suffix(
+                                        &self.langsmith_key_input,
+                                        "langsmith-toggle-mask",
+                                        cx,
+                                    )),
+                            )
                             .child(
                                 div()
                                     .id("langsmith-save")
@@ -1602,7 +1870,7 @@ impl gpui::Render for SettingsWindow {
                 let active = current_page == page;
                 div()
                     .id(id)
-                    .flex_1()
+                    // 不设 flex_1：按钮保持自然高度（py_2 + text_sm），堆在栏顶不平分空间。
                     .rounded_md()
                     .px_3()
                     .py_2()
@@ -1617,6 +1885,7 @@ impl gpui::Render for SettingsWindow {
                     .child(label)
             }
         };
+        let nav_about = nav("关于", SettingsPage::About, "nav-about");
         let nav_models = nav("模型", SettingsPage::Models, "nav-models");
         let nav_mcp = nav("MCP 服务", SettingsPage::Mcp, "nav-mcp");
         let nav_tools = nav("工具配置", SettingsPage::Tools, "nav-tools");
@@ -1624,12 +1893,19 @@ impl gpui::Render for SettingsWindow {
 
         // 右侧面板
         let panel = match self.page {
+            SettingsPage::About => Self::render_about_panel(cx),
             SettingsPage::Models => self.render_models_panel(&cfg, window, cx),
             SettingsPage::Mcp => self.render_mcp_panel(&cfg, window, cx),
             SettingsPage::Tools => self.render_tools_panel(&cfg, window, cx),
             SettingsPage::Skills => self.render_skills_panel(window, cx),
         };
 
+        let nav_about = nav_about
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.page = SettingsPage::About;
+                this.status = None;
+                cx.notify();
+            }));
         let nav_models = nav_models
             .on_click(cx.listener(|this, _ev, _window, cx| {
                 this.page = SettingsPage::Models;
@@ -1695,6 +1971,7 @@ impl gpui::Render for SettingsWindow {
                             .border_r_1()
                             .border_color(rgb(0x2a2a3a))
                             .p_2()
+                            .child(nav_about)
                             .child(nav_models)
                             .child(nav_mcp)
                             .child(nav_tools)
@@ -1727,6 +2004,41 @@ mod tests {
         assert_eq!(SettingsPage::Skills, SettingsPage::Skills);
         assert_ne!(SettingsPage::Tools, SettingsPage::Skills);
         assert_eq!(SettingsPage::Models, SettingsPage::Models);
+    }
+
+    #[test]
+    fn about_dirs_resolve_under_home_with_isolated_env() {
+        // HOME_LOCK 隔离 HOME，避免断言真实用户目录。
+        let _guard = HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // env::set_var/remove_var 在 2024 edition 为 unsafe（进程级全局），与 app_state 同款。
+        unsafe { std::env::set_var("HOME", "/tmp/fake-home-about") };
+        let dirs = SettingsWindow::about_dirs();
+        // 四类目录都在清单里，且解析路径落在隔离 HOME 下（工作区除外，随仓库走）。
+        assert_eq!(dirs.len(), 4);
+        for dir in dirs {
+            let path = SettingsWindow::resolve_about_dir(dir.kind);
+            if dir.kind == AboutDirKind::Workspace {
+                assert!(path.ends_with("harness"), "workspace 应解析为 harness/：{path:?}");
+            } else {
+                assert!(
+                    path.starts_with("/tmp/fake-home-about"),
+                    "{} 应落在 HOME 下：{path:?}",
+                    dir.display
+                );
+            }
+        }
+        let root = SettingsWindow::resolve_about_dir(AboutDirKind::ConfigRoot);
+        assert_eq!(root, std::path::PathBuf::from("/tmp/fake-home-about/.config/opencopilet"));
+        let memory = SettingsWindow::resolve_about_dir(AboutDirKind::Memory);
+        assert_eq!(
+            memory,
+            std::path::PathBuf::from("/tmp/fake-home-about/.config/opencopilet/memory")
+        );
+        let skills = SettingsWindow::resolve_about_dir(AboutDirKind::Skills);
+        assert_eq!(skills, std::path::PathBuf::from("/tmp/fake-home-about/.agents/skills"));
+        unsafe { std::env::remove_var("HOME") };
     }
 
     #[test]
