@@ -686,40 +686,30 @@ fn pick_final_files(
     last.into_iter().collect()
 }
 
-/// 从 write_file 的 tool_result 文本提取工作区内落盘文件的绝对路径。
+/// 从 write_file 的 tool_result 文本提取落盘文件的**绝对路径**。
 ///
-/// 结果文本形态不定（成功提示/路径/摘要），宽松策略：
-/// 在文本与工作区路径里找存在的文件路径；找不到回退 None（兜底扫描会补）。
+/// deepagents 成功回包形如 `Updated file <路径>`，路径可能是相对工作区的
+/// （实测 `hello.txt`、`out/report.md`）也可能是绝对路径。策略：
+/// 1. 文本里出现工作区前缀的绝对路径且真实存在 → 直接用；
+/// 2. `Updated file <path>` 模式 → 拼到 workspace 下，存在即用；
+/// 3. 都不行 → None（兜底扫描会补）。
 fn extract_written_path(result: &str, workspace: &str) -> Option<String> {
     let ws = std::path::Path::new(workspace);
-    // 优先：结果里出现 workspace 前缀的路径。
+    // 1) 结果里出现 workspace 前缀的绝对路径。
     for token in result.split(|c: char| c.is_whitespace() || c == '`' || c == '"' || c == '\'') {
         let t = token.trim_end_matches(|c: char| c == ',' || c == ')' || c == '：' || c == ':');
         if t.starts_with(workspace) && std::path::Path::new(t).is_file() {
             return Some(t.to_string());
         }
     }
-    // 回退：找 inbox 内最近修改的文件（write_file 常写相对路径）。
-    newest_file_under(&ws.join("inbox")).map(|p| p.to_string_lossy().into_owned())
-}
-
-/// 找目录下最近修改的一个文件（mtime 在给定时间之后优先；目录不存在返回 None）。
-fn newest_file_under(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
-            best = Some((mtime, p));
+    // 2) "Updated file <path>"（或含路径的任意尾行）→ 相对路径拼 workspace。
+    for token in result.split_whitespace() {
+        let candidate = ws.join(token);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
         }
     }
-    best.map(|(_, p)| p)
+    None
 }
 
 /// 兜底扫描：递归找工作区内 mtime > turn_start 的文件，排除中间目录与
@@ -817,14 +807,17 @@ mod tests {
         // 结果文本带绝对路径 → 直接命中
         let got = extract_written_path(&format!("已写入 {}", f.display()), ws.to_str().unwrap());
         assert_eq!(got.as_deref(), Some(f.to_str().unwrap()));
-        // 结果不含路径 → 回退 inbox 最近文件
-        let inbox = ws.join("inbox");
-        std::fs::create_dir_all(&inbox).unwrap();
-        let g = inbox.join("latest.md");
-        std::fs::write(&g, b"y").unwrap();
-        let got = extract_written_path("写入完成", ws.to_str().unwrap());
-        assert_eq!(got.as_deref(), Some(g.to_str().unwrap()));
-        // 两者都无 → None
+        // deepagents 实际回包形态：Updated file <相对路径> → 拼到 workspace
+        let got = extract_written_path("Updated file out.csv", ws.to_str().unwrap());
+        assert_eq!(got.as_deref(), Some(f.to_str().unwrap()));
+        // 子目录相对路径
+        let sub = ws.join("out");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_file = sub.join("report.md");
+        std::fs::write(&sub_file, b"y").unwrap();
+        let got = extract_written_path("Updated file out/report.md", ws.to_str().unwrap());
+        assert_eq!(got.as_deref(), Some(sub_file.to_str().unwrap()));
+        // 都找不到 → None
         let empty_ws = tmp.join("ws2");
         std::fs::create_dir_all(&empty_ws).unwrap();
         assert_eq!(
@@ -867,7 +860,6 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
-    use super::*;
 
     fn spec(name: &str, base: &str) -> ModelSpec {
         ModelSpec {
