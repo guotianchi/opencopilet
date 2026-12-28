@@ -16,6 +16,7 @@ use gpui::{
     WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_component::input::{Input, InputContent, InputEvent, InputState, Textarea, TextareaState};
+
 use gpui_component::{Theme, ThemeMode};
 use gpui_platform::application;
 
@@ -768,6 +769,63 @@ impl Render for MainWindow {
     }
 }
 
+/// 文件卡片：agent 生成文件的展示与打开（图标按扩展名，点击系统默认程序）。
+fn render_file_card(
+    card: &crate::app_state::ChatFileCard,
+    id: SharedString,
+    state: Entity<AppState>,
+) -> gpui::AnyElement {
+    let icon = crate::app_state::file_icon_for(&card.name);
+    let path = card.path.clone();
+    let card_path = card.path.clone();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded_lg()
+        .px_3()
+        .py_2()
+        .bg(rgb(0x22303f))
+        .border_1()
+        .border_color(rgb(0x33607a))
+        .text_sm()
+        .text_color(rgb(0xd0e7ff))
+        .cursor_pointer()
+        .hover(|h| h.bg(rgb(0x2a4054)))
+        .child(div().text_lg().child(icon))
+        .child(div().flex_col().child(div().child(card.name.clone())).child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x7fa8c9))
+                .child("点击打开文件"),
+        ))
+        .on_click(move |ev, window, cx| {
+            let p = std::path::PathBuf::from(&path);
+            if p.exists() {
+                cx.open_with_system(&p);
+            } else {
+                // 文件可能被外部移动/删除：提示而不崩溃。
+                let exists = p.exists();
+                if !exists {
+                    state.update(cx, |s, _cx| {
+                        if let Some(task) = s.tasks.iter_mut().find(|t| {
+                            Some(t.id) == s.active_task
+                        }) {
+                            task.messages.push(crate::app_state::ChatMessage::Info(format!(
+                                "无法打开：文件不存在 {}",
+                                card_path
+                            )));
+                        }
+                    });
+                }
+            }
+            let _ = ev;
+            let _ = window;
+        })
+        .into_any_element()
+}
+
 /// Agent 对话页签：消息流 + 确认条 + 输入框。
 fn agent_pane(
     state: Entity<AppState>,
@@ -837,6 +895,7 @@ fn agent_pane(
             ChatMessage::User(t) | ChatMessage::Assistant(t) | ChatMessage::Info(t) => {
                 t.chars().count()
             }
+            ChatMessage::FileCard(_) => 1,
         })
         .unwrap_or(0);
     if messages.len() > *last_len || tail_len > *last_tail_len {
@@ -1016,7 +1075,8 @@ fn agent_pane(
                                     )
                                     .selectable(true),
                                 ),
-                        ),
+                        )
+                        .into_any_element(),
                     ChatMessage::Assistant(text) => div()
                         .rounded_lg()
                         .px_3()
@@ -1032,7 +1092,8 @@ fn agent_pane(
                                 text.clone(),
                             )
                             .selectable(true),
-                        ),
+                        )
+                        .into_any_element(),
                     ChatMessage::Info(text) => div()
                         .text_xs()
                         .text_color(if text.starts_with("错误：") {
@@ -1047,7 +1108,11 @@ fn agent_pane(
                                 text.clone(),
                             )
                             .selectable(true),
-                        ),
+                        )
+                        .into_any_element(),
+                    ChatMessage::FileCard(card) => {
+                        render_file_card(card, fingerprint("f", &card.path), state.clone())
+                    }
                     }
                 })),
         )
@@ -1057,6 +1122,10 @@ fn agent_pane(
         })
         // 斜杠命令补全候选（输入以 / 开头时显示匹配的 skill）
         .child(palette)
+        // 附件条：待发送的粘贴附件（图标 + 文件名 + 大小 + × 移除）
+        .children((!task.attachments.is_empty()).then(|| {
+            attachment_bar(task_id, &task.attachments, state.clone())
+        }))
         // 输入行（flex-shrink-0：窗口缩到多小输入区都不被遮盖）
         .child(
             div()
@@ -1072,6 +1141,7 @@ fn agent_pane(
                     &execution_mode,
                     task_id,
                     mode_menu_open,
+                    state.clone(),
                     cx,
                 ))
                 .child(model_picker(
@@ -1084,6 +1154,67 @@ fn agent_pane(
                 //「■ 停止」，点击终止本轮后按钮恢复「发送 ⏎」。
                 .child(send_toggle_button(task_id, task_running, cx)),
         )
+        .into_any_element()
+}
+
+/// 附件条：粘贴后待发送的文件（点击 × 移除；随消息发送后自动清空）。
+fn attachment_bar(
+    task_id: u64,
+    attachments: &[app_state::Attachment],
+    state: Entity<AppState>,
+) -> gpui::AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .flex_shrink_0()
+        .gap_1()
+        .px_3()
+        .pt_2()
+        .children(attachments.iter().enumerate().map(|(idx, att)| {
+            let state = state.clone();
+            let icon = app_state::file_icon_for(&att.name);
+            div()
+                .id(SharedString::from(format!("att-{task_id}-{idx}")))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded_md()
+                .px_2()
+                .py_1()
+                .bg(rgb(0x22303f))
+                .border_1()
+                .border_color(rgb(0x33607a))
+                .text_xs()
+                .text_color(rgb(0xd0e7ff))
+                .child(format!("{icon} {}", att.name))
+                .child(
+                    div().text_color(rgb(0x7fa8c9)).child(att.size_label()),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("att-rm-{task_id}-{idx}")))
+                        .px_1()
+                        .rounded_sm()
+                        .text_color(rgb(0x8888a0))
+                        .hover(|h| h.bg(rgb(0x4a1120)).text_color(rgb(0xff878f)))
+                        .child("×")
+                        .on_click({
+                            let state = state.clone();
+                            move |_ev, window, cx| {
+                                state.update(cx, |s, _cx| {
+                                    if let Some(task) =
+                                        s.tasks.iter_mut().find(|t| t.id == task_id)
+                                    {
+                                        if idx < task.attachments.len() {
+                                            task.attachments.remove(idx);
+                                        }
+                                    }
+                                });
+                                window.refresh();
+                            }
+                        }),
+                )
+        }))
         .into_any_element()
 }
 
@@ -1302,6 +1433,7 @@ fn agent_input(
     current_mode: &str,
     task_id: u64,
     mode_menu_open: Option<u64>,
+    state: Entity<AppState>,
     cx: &mut Context<MainWindow>,
 ) -> gpui::AnyElement {
     div()
@@ -1310,7 +1442,52 @@ fn agent_input(
         .min_w_0()
         // 5 倍输入框高度：多行编辑区，Enter 发送、Shift+Enter 换行。
         // pb 预留胶囊高度，避免多行输入时文字压到左下角模式选择胶囊。
-        .child(Textarea::new(input).h(px(133.)).pb(px(32.)))
+        // on_paste：粘贴 Finder 复制的文件（ExternalPaths）时拦截默认文本
+        // 插入，复制文件进工作区 inbox/ 并加入附件条；文本粘贴行为不变。
+        .child(
+            Textarea::new(input).h(px(133.)).pb(px(32.)).on_paste({
+                let state = state.clone();
+                move |item, window, cx| {
+                    let paths: Vec<std::path::PathBuf> = item
+                        .entries()
+                        .iter()
+                        .filter_map(|e| match e {
+                            gpui::ClipboardEntry::ExternalPaths(paths) => {
+                                Some(paths.0.clone())
+                            }
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                    if paths.is_empty() {
+                        return false; // 文本/图片粘贴走默认插入
+                    }
+                    let mut copied = Vec::new();
+                    let mut errors = Vec::new();
+                    for p in paths {
+                        // 粘贴时立即复制：源文件可能在粘贴后被移动/删除。
+                        let ws = state.read(cx).workspace_root_for(task_id);
+                        match app_state::copy_into_inbox(&ws, &p) {
+                            Ok(att) => copied.push(att),
+                            Err(e) => errors.push(format!("{}：{e:#}", p.display())),
+                        }
+                    }
+                    state.update(cx, |s, _cx| {
+                        if let Some(task) = s.tasks.iter_mut().find(|t| t.id == task_id) {
+                            task.attachments.extend(copied);
+                            if !errors.is_empty() {
+                                task.messages.push(app_state::ChatMessage::Info(format!(
+                                    "附件添加失败：{}",
+                                    errors.join("；")
+                                )));
+                            }
+                        }
+                    });
+                    window.refresh();
+                    true // 已接管：输入框不插入任何文本
+                }
+            })
+        )
         .children(mode_picker(current_mode, task_id, mode_menu_open, cx))
         .into_any_element()
 }

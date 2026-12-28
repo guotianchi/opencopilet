@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
+use anyhow::Context;
 use opencopilet_agent::harness::storage_client::{self, TaskMessage};
 
 /// 执行模式下拉选项：快速 / 自动 / 极致。
@@ -44,10 +45,21 @@ pub enum ChatMessage {
     User(String),
     Assistant(String),
     Info(String),
+    /// agent 生成的文件卡片（不持久化；历史回放无卡片）。
+    FileCard(ChatFileCard),
+}
+
+/// 一张文件卡片：agent 本轮在工作区生成的文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatFileCard {
+    /// 文件名（不含路径）。
+    pub name: String,
+    /// 工作区内绝对路径（点击打开用）。
+    pub path: String,
 }
 
 impl ChatMessage {
-    /// 从服务端持久化消息重建（Info 不持久化）。
+    /// 从服务端持久化消息重建（Info / FileCard 不持久化）。
     fn from_task_message(msg: &TaskMessage) -> Option<Self> {
         Some(match msg.role.as_str() {
             "user" => ChatMessage::User(msg.content.clone()),
@@ -55,6 +67,120 @@ impl ChatMessage {
             _ => return None,
         })
     }
+}
+
+/// 扩展名 → 文件类型图标（emoji）。未知扩展名回退「📄」。
+pub fn file_icon_for(name: &str) -> &'static str {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .filter(|ext| !ext.is_empty() && ext.len() < name.len())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => "📕",
+        "doc" | "docx" | "rtf" | "odt" => "📘",
+        "xls" | "xlsx" | "csv" | "tsv" => "📊",
+        "ppt" | "pptx" | "key" => "📽",
+        "md" | "markdown" | "txt" | "log" => "📝",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "heic" => "🖼",
+        "mp4" | "mov" | "avi" | "mkv" | "webm" => "🎬",
+        "mp3" | "wav" | "aac" | "flac" | "m4a" => "🎵",
+        "zip" | "tar" | "gz" | "bz2" | "7z" | "rar" | "tgz" => "🗜",
+        "json" | "yaml" | "yml" | "toml" | "xml" | "html" | "css" => "🧾",
+        "rs" | "py" | "js" | "ts" | "jsx" | "tsx" | "java" | "go" | "c" | "h" | "cpp"
+        | "hpp" | "sh" | "rb" | "php" | "swift" | "kt" | "sql" => "📜",
+        "ipynb" => "📒",
+        "exe" | "app" | "dmg" | "msi" | "deb" | "rpm" => "⚙️",
+        _ => "📄",
+    }
+}
+
+/// 一个待发送的粘贴附件（已复制进工作区 inbox/）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// 工作区内绝对路径（inbox/ 下）。
+    pub path: String,
+    /// 展示用文件名（不含目录）。
+    pub name: String,
+    /// 字节数。
+    pub size: u64,
+}
+
+impl Attachment {
+    /// 人类可读大小（B / KB / MB）。
+    pub fn size_label(&self) -> String {
+        if self.size >= 1024 * 1024 {
+            format!("{:.1} MB", self.size as f64 / (1024.0 * 1024.0))
+        } else if self.size >= 1024 {
+            format!("{:.1} KB", self.size as f64 / 1024.0)
+        } else {
+            format!("{} B", self.size)
+        }
+    }
+}
+
+/// 把源文件复制进工作区 inbox/ 目录；重名自动追加序号不覆盖。
+///
+/// 返回附件（路径 + 文件名 + 大小）；源文件缺失/不可读时报错。
+pub fn copy_into_inbox(workspace_root: &str, source: &std::path::Path) -> anyhow::Result<Attachment> {
+    let inbox = std::path::Path::new(workspace_root).join("inbox");
+    std::fs::create_dir_all(&inbox).context("创建 inbox 目录失败")?;
+    let name = source
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .context("源路径缺少文件名")?;
+    let data = std::fs::read(source).with_context(|| format!("读取源文件失败：{}", source.display()))?;
+    // 重名加序号：report.csv → report-2.csv → report-3.csv（保留扩展名）。
+    let stem = std::path::Path::new(&name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.clone());
+    let ext = std::path::Path::new(&name)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let mut target_name = name.clone();
+    let mut n: u32 = 1;
+    loop {
+        if !inbox.join(&target_name).exists() {
+            break;
+        }
+        n += 1;
+        target_name = format!("{stem}-{n}{ext}");
+        if n > 9999 {
+            anyhow::bail!("inbox 内重名文件过多，无法分配新文件名");
+        }
+    }
+    let target = inbox.join(&target_name);
+    std::fs::write(&target, &data).with_context(|| format!("写入失败：{}", target.display()))?;
+    Ok(Attachment {
+        path: target.to_string_lossy().into_owned(),
+        name: target_name,
+        size: data.len() as u64,
+    })
+}
+
+/// 组装带附件的用户消息正文：附件说明行 + 用户原文。
+///
+/// agent 按指引先用 read_file 读工作区文件，再按文字要求处理。
+pub fn compose_message_with_attachments(text: &str, attachments: &[Attachment]) -> String {
+    if attachments.is_empty() {
+        return text.to_string();
+    }
+    let mut lines = Vec::new();
+    for a in attachments {
+        lines.push(format!(
+            "- inbox/{}（{}）",
+            a.name,
+            a.size_label()
+        ));
+    }
+    format!(
+        "[附件]\n{}\n以上文件位于任务工作区，请先用 read_file 读取内容，再按以下要求处理：\n{}",
+        lines.join("\n"),
+        text
+    )
 }
 
 /// 一条活动日志（Agent 操作流水，类似编码助手的实时操作日志）。
@@ -75,6 +201,8 @@ pub struct AppTask {
     pub messages: Vec<ChatMessage>,
     /// 输入框草稿。
     pub draft: String,
+    /// 待发送的粘贴附件（已复制进工作区 inbox/；随消息发送后清空）。
+    pub attachments: Vec<Attachment>,
     /// 任务绑定的模型名（None = 用配置第一个模型）。
     pub model_name: Option<String>,
     /// 任务执行模式（fast | auto | extreme）；每任务持久，按消息透传给编排器。
@@ -228,6 +356,7 @@ impl AppState {
                         active_tab: AppTab::Agent,
                         messages: Vec::new(),
                         draft: String::new(),
+                        attachments: Vec::new(),
                         model_name: task.model_name,
                         execution_mode: normalize_execution_mode(&task.execution_mode),
                         running: false,
@@ -274,6 +403,7 @@ impl AppState {
                     active_tab: AppTab::Agent,
                     messages: Vec::new(),
                     draft: String::new(),
+                    attachments: Vec::new(),
                     model_name: task.model_name,
                     execution_mode: normalize_execution_mode(&task.execution_mode),
                     running: false,
@@ -298,6 +428,7 @@ impl AppState {
                     active_tab: AppTab::Agent,
                     messages: Vec::new(),
                     draft: String::new(),
+                    attachments: Vec::new(),
                     model_name: None,
                     execution_mode: "auto".to_string(),
                     running: false,
@@ -466,16 +597,21 @@ impl AppState {
     /// `pinned_skills`：斜杠命令解析出的点名 skill；空 Vec 表示普通消息。
     pub fn send_draft(&mut self, pinned_skills: Vec<String>) {
         let Some(id) = self.active_task else { return };
-        let text = {
+        // 附件随消息发送：正文 = 附件说明行 + 用户原文；发送后清空附件条。
+        let (text, has_attachments) = {
             let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else { return };
             let text = task.draft.trim().to_string();
-            if text.is_empty() {
+            if text.is_empty() && task.attachments.is_empty() {
                 return;
             }
+            let attachments = std::mem::take(&mut task.attachments);
+            let text = compose_message_with_attachments(&text, &attachments);
+            let has_attachments = !attachments.is_empty();
             task.draft.clear();
             task.messages.push(ChatMessage::User(text.clone()));
-            text
+            (text, has_attachments)
         };
+        let _ = has_attachments;
 
         // 新一轮开始：清掉上一轮的红色错误横幅。
         self.error_banner.remove(&id);
@@ -559,6 +695,18 @@ impl AppState {
         }
     }
 
+    /// 任务工作区根目录（与 agent_session::run_turn 的推导一致）。
+    pub fn workspace_root_for(&self, task_id: u64) -> String {
+        std::env::var("HOME")
+            .map(|home| format!("{home}/OpenCopilet/workspace/task-{task_id}"))
+            .unwrap_or_else(|_| {
+                std::env::temp_dir()
+                    .join(format!("task-{task_id}"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+    }
+
     /// 轮询 Agent 回答与确认请求（UI 每帧调用）。
     ///
     /// role："stream" = 正在生成的 assistant 消息（追加到最后一条同 role 消息，
@@ -584,6 +732,19 @@ impl AppState {
                     } else {
                         task.messages.push(ChatMessage::Assistant(text));
                     }
+                    dirty = true;
+                    continue;
+                }
+                if role == "file" {
+                    // agent 生成文件：追加文件卡片（点选打开；不持久化）。
+                    let path = std::path::PathBuf::from(&text);
+                    task.messages.push(ChatMessage::FileCard(ChatFileCard {
+                        name: path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| text.clone()),
+                        path: text,
+                    }));
                     dirty = true;
                     continue;
                 }
@@ -964,6 +1125,7 @@ pub(crate) mod tests {
             active_tab: AppTab::Agent,
             messages: Vec::new(),
             draft: String::new(),
+            attachments: Vec::new(),
             model_name: None,
             execution_mode: "auto".into(),
             running: false,
@@ -977,6 +1139,7 @@ pub(crate) mod tests {
             active_tab: AppTab::Agent,
             messages: vec![ChatMessage::User("要删的".into())],
             draft: String::new(),
+            attachments: Vec::new(),
             model_name: None,
             execution_mode: "auto".into(),
             running: false,
@@ -990,6 +1153,7 @@ pub(crate) mod tests {
             active_tab: AppTab::Agent,
             messages: Vec::new(),
             draft: String::new(),
+            attachments: Vec::new(),
             model_name: None,
             execution_mode: "auto".into(),
             running: false,
@@ -1044,6 +1208,95 @@ pub(crate) mod tests {
         let _ = s.poll_agent();
         assert!(!s.error_banner.contains_key(&2));
 
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn copy_into_inbox_renames_on_conflict() {
+        let tmp = std::env::temp_dir().join(format!("oc-inbox-test-{}", std::process::id()));
+        let ws = tmp.join("ws");
+        let src_dir = tmp.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("report.csv");
+        std::fs::write(&src, b"a,b\n1,2\n").unwrap();
+
+        let a1 = copy_into_inbox(ws.to_str().unwrap(), &src).unwrap();
+        assert_eq!(a1.name, "report.csv");
+        assert_eq!(a1.size, 8);
+        assert!(std::path::Path::new(&a1.path).is_file());
+        assert!(a1.path.contains("inbox"));
+
+        let a2 = copy_into_inbox(ws.to_str().unwrap(), &src).unwrap();
+        assert_eq!(a2.name, "report-2.csv");
+        let a3 = copy_into_inbox(ws.to_str().unwrap(), &src).unwrap();
+        assert_eq!(a3.name, "report-3.csv");
+        // 无扩展名文件也走序号
+        let src2 = src_dir.join("README");
+        std::fs::write(&src2, b"hi").unwrap();
+        let b1 = copy_into_inbox(ws.to_str().unwrap(), &src2).unwrap();
+        assert_eq!(b1.name, "README");
+        let b2 = copy_into_inbox(ws.to_str().unwrap(), &src2).unwrap();
+        assert_eq!(b2.name, "README-2");
+        // 源缺失报错
+        assert!(copy_into_inbox(ws.to_str().unwrap(), &src_dir.join("missing.txt")).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compose_message_with_attachments_formats_guidance() {
+        let att = Attachment {
+            path: "/ws/inbox/data.csv".into(),
+            name: "data.csv".into(),
+            size: 2048,
+        };
+        let out = compose_message_with_attachments("总结这个文件", &[att]);
+        assert!(out.contains("[附件]"));
+        assert!(out.contains("- inbox/data.csv（2.0 KB）"));
+        assert!(out.contains("read_file"));
+        assert!(out.contains("总结这个文件"));
+        // 无附件时正文原样
+        assert_eq!(compose_message_with_attachments("纯文字", &[]), "纯文字");
+        // 空文字但有附件也不丢
+        let out2 = compose_message_with_attachments("", &[Attachment {
+            path: "/ws/inbox/a.txt".into(),
+            name: "a.txt".into(),
+            size: 10,
+        }]);
+        assert!(out2.contains("inbox/a.txt"));
+    }
+
+    #[test]
+    fn file_icon_matches_extension() {
+        assert_eq!(file_icon_for("a.pdf"), "📕");
+        assert_eq!(file_icon_for("b.CSV"), "📊");
+        assert_eq!(file_icon_for("c.md"), "📝");
+        assert_eq!(file_icon_for("d.py"), "📜");
+        assert_eq!(file_icon_for("e.zip"), "🗜");
+        assert_eq!(file_icon_for("noext"), "📄");
+        assert_eq!(file_icon_for("x.unknownext"), "📄");
+    }
+
+    #[test]
+    fn poll_agent_file_event_pushes_card() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = isolate();
+        let mut s = AppState::new();
+        s.new_task();
+        s.active_task = Some(1);
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, String, String)>();
+        tx.send((
+            1,
+            "file".to_string(),
+            "/tmp/ws/inbox/result.csv".to_string(),
+        ))
+        .unwrap();
+        s.agent_answers = Some(rx);
+        assert!(s.poll_agent());
+        assert!(matches!(
+            s.tasks[0].messages.last(),
+            Some(ChatMessage::FileCard(card)) if card.name == "result.csv"
+        ));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

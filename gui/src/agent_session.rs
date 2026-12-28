@@ -19,6 +19,7 @@ use crate::app_state::{ConfirmReply, ConfirmRequest};
 /// 发往界面的回传：(task_id, role, text)。
 ///
 /// 带 task_id 让 UI 按「消息属于哪个任务」路由，而不是错误地挂到当前选中任务。
+/// role 为 "file" 时 text = 工作区内文件路径，UI 转 ChatMessage::FileCard。
 pub type AnswerEvent = (u64, String, String);
 
 /// 发往界面的提问请求（从 UI 线程）。
@@ -312,6 +313,7 @@ fn run_turn(
     let workspace = std::env::var("HOME")
         .map(|home| format!("{home}/OpenCopilet/workspace/task-{task_id}"))
         .unwrap_or_else(|_| std::env::temp_dir().join(format!("task-{task_id}")).to_string_lossy().into_owned());
+    let workspace_for_events = workspace.clone();
 
     let req = ChatRequest::chat(
         format!("req-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()),
@@ -345,6 +347,10 @@ fn run_turn(
     let mut always_allow = false;
     // 子任务中间输出的行缓冲（channel=info 的 token 聚合为整行后进活动日志）。
     let mut sub_log = String::new();
+    // 本轮已展示过的文件卡片路径（tool_result 主通道 + 兜底扫描去重）。
+    let mut reported_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 本轮开始时刻（兜底扫描只认其后新增的文件）。
+    let turn_start = std::time::SystemTime::now();
     // 取消置位后无事件的最长等待：LLM 非流式调用可能长时间不产生事件，
     // 协议级 cancel 要等它返回才生效；超过硬超时直接放弃本轮（按钮不卡死）。
     let cancel_grace = std::time::Duration::from_secs(15);
@@ -419,6 +425,14 @@ fn run_turn(
                 let mark = if ev.tool_ok.unwrap_or(true) { "✓" } else { "✗" };
                 let result = ev.result.clone().unwrap_or_default();
                 let _ = answers.send((task_id, "info".into(), format!("{mark} {name}：{result}")));
+                // agent 写文件成功 → 提取落盘路径，回传文件卡片事件。
+                if name == "write_file" && ev.tool_ok.unwrap_or(false) {
+                    if let Some(path) = extract_written_path(&result, &workspace_for_events) {
+                        if reported_files.insert(path.clone()) {
+                            let _ = answers.send((task_id, "file".into(), path));
+                        }
+                    }
+                }
             }
             "todos_update" => {
                 if let Some(todos) = ev.todos {
@@ -592,6 +606,12 @@ fn run_turn(
                     let _ = answers.send((task_id, "info".into(), rest));
                     sub_log.clear();
                 }
+                // 兜底扫描：write_file 事件没带全路径或 agent 用 execute 生成
+                // 文件时，扫工作区找到本轮开始后新增的文件补发卡片。
+                for path in scan_new_files(&workspace_for_events, turn_start, &reported_files) {
+                    reported_files.insert(path.clone());
+                    let _ = answers.send((task_id, "file".into(), path));
+                }
                 // 终态：固化回答（stream 阶段的半成品已由 UI 替换）。
                 // final_answer 为空时回退用已累积的流文本，避免回答整体消失。
                 let answer = match ev.answer {
@@ -610,8 +630,146 @@ fn run_turn(
     }
 }
 
+/// 从 write_file 的 tool_result 文本提取工作区内落盘文件的绝对路径。
+///
+/// 结果文本形态不定（成功提示/路径/摘要），宽松策略：
+/// 在文本与工作区路径里找存在的文件路径；找不到回退 None（兜底扫描会补）。
+fn extract_written_path(result: &str, workspace: &str) -> Option<String> {
+    let ws = std::path::Path::new(workspace);
+    // 优先：结果里出现 workspace 前缀的路径。
+    for token in result.split(|c: char| c.is_whitespace() || c == '`' || c == '"' || c == '\'') {
+        let t = token.trim_end_matches(|c: char| c == ',' || c == ')' || c == '：' || c == ':');
+        if t.starts_with(workspace) && std::path::Path::new(t).is_file() {
+            return Some(t.to_string());
+        }
+    }
+    // 回退：找 inbox 内最近修改的文件（write_file 常写相对路径）。
+    newest_file_under(&ws.join("inbox")).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// 找目录下最近修改的一个文件（mtime 在给定时间之后优先；目录不存在返回 None）。
+fn newest_file_under(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+            best = Some((mtime, p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// 兜底扫描：递归找工作区内 mtime > turn_start 的文件，排除中间目录与
+/// 已报告过的路径。返回新文件绝对路径列表（按修改时间升序）。
+fn scan_new_files(
+    workspace: &str,
+    turn_start: std::time::SystemTime,
+    reported: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let skip_dirs = ["inbox", "__pycache__", "node_modules", ".git", ".venv", "target"];
+    let mut found: Vec<(std::time::SystemTime, String)> = Vec::new();
+    let mut stack = vec![std::path::PathBuf::from(workspace)];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if p.is_dir() {
+                if !skip_dirs.contains(&name.as_str()) {
+                    stack.push(p);
+                }
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let Ok(mtime) = meta.modified() else { continue };
+            if mtime <= turn_start {
+                continue;
+            }
+            let path = p.to_string_lossy().into_owned();
+            if reported.contains(&path) {
+                continue;
+            }
+            found.push((mtime, path));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_written_path_finds_workspace_file() {
+        let tmp = std::env::temp_dir().join(format!("oc-wp-test-{}", std::process::id()));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let f = ws.join("out.csv");
+        std::fs::write(&f, b"x").unwrap();
+
+        // 结果文本带绝对路径 → 直接命中
+        let got = extract_written_path(&format!("已写入 {}", f.display()), ws.to_str().unwrap());
+        assert_eq!(got.as_deref(), Some(f.to_str().unwrap()));
+        // 结果不含路径 → 回退 inbox 最近文件
+        let inbox = ws.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let g = inbox.join("latest.md");
+        std::fs::write(&g, b"y").unwrap();
+        let got = extract_written_path("写入完成", ws.to_str().unwrap());
+        assert_eq!(got.as_deref(), Some(g.to_str().unwrap()));
+        // 两者都无 → None
+        let empty_ws = tmp.join("ws2");
+        std::fs::create_dir_all(&empty_ws).unwrap();
+        assert_eq!(
+            extract_written_path("nothing", empty_ws.to_str().unwrap()),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scan_new_files_skips_inbox_and_old_files() {
+        let tmp = std::env::temp_dir().join(format!("oc-scan-test-{}", std::process::id()));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(ws.join("inbox")).unwrap();
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let old = ws.join("old.txt");
+        std::fs::write(&old, b"old").unwrap();
+        let new_f = ws.join("sub").join("new.md");
+        std::fs::write(&new_f, b"new").unwrap();
+        let in_inbox = ws.join("inbox").join("att.csv");
+        std::fs::write(&in_inbox, b"att").unwrap();
+        // 保证 mtime 有差异
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let turn_start = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let fresh = ws.join("fresh.json");
+        std::fs::write(&fresh, b"{}").unwrap();
+
+        let got = scan_new_files(
+            ws.to_str().unwrap(),
+            turn_start,
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(got, vec![fresh.to_string_lossy().into_owned()]);
+
+        // 已报告过的不重复
+        let mut reported = std::collections::HashSet::new();
+        reported.insert(fresh.to_string_lossy().into_owned());
+        assert!(scan_new_files(ws.to_str().unwrap(), turn_start, &reported).is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
     use super::*;
 
     fn spec(name: &str, base: &str) -> ModelSpec {
