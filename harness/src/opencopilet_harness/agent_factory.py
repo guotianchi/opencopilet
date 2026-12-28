@@ -10,8 +10,13 @@ import asyncio
 import os
 from typing import Any
 
+# LocalShellBackend 在模块级导入（docling 后端的类定义需要它作基类）。
+# deepagents 依赖在 harness venv 中必装，此处导入成本可控。
+from deepagents.backends.local_shell import LocalShellBackend
+
 from .confirm import ConfirmBridge, DangerousToolConfirmMiddleware
 from .cancellation import check_cancelled
+from .docling_read import convert_document_or_error, is_docling_supported
 from .events import (
     args_summary,
     event_info,
@@ -109,9 +114,11 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
             )
         )
 
-    # 执行后端：LocalShellBackend（支持 execute + 直接从真实磁盘读 skill 文件）。
+    # 执行后端：DoclingShellBackend（LocalShellBackend + docling 文档转
+    # Markdown）。read_file 对 docx/xlsx/pptx/html/pdf 返回可读文本，
+    # 其余类型与 execute/写文件行为与 LocalShellBackend 一致。
     # 注：这是无沙箱的本地 shell + 文件系统访问，仅适用于可信开发环境。
-    backend = LocalShellBackend(
+    backend = DoclingShellBackend(
         root_dir=req.workspace_root,
         virtual_mode=False,
         inherit_env=True,
@@ -126,6 +133,8 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
             "需要时效性或外部事实时调用 internet_search（可传 time_range 限定 day/week/"
             "month/year 缩小时间范围），并用它给出的 URL 作为信息来源。"
             "接到复杂任务先用 write_todos 拆解清单，逐项推进并保持清单更新。"
+            "读取 docx/xlsx/pptx/html/pdf 等文档时直接 read_file，返回的是转换后的"
+            " Markdown（含标题与表格结构），无需额外解析脚本。"
             "运行 skill 中的脚本时：脚本位于该 skill 的 scripts/ 子目录，用 SKILL.md "
             "path 字段指向的绝对路径拼出绝对脚本路径再 execute，不要用相对路径"
             "（当前工作目录是任务工作区，不含 skill 脚本）。"
@@ -137,6 +146,33 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
         backend=backend,
     )
     return agent, warnings
+
+
+class DoclingShellBackend(LocalShellBackend):
+    """LocalShellBackend + docling：read_file 对文档类型返回 Markdown。
+
+    docx/xlsx/pptx/html/pdf 经 docling 转 Markdown（模型可读的标题/表格
+    结构）；其余类型（纯文本、图片 base64、音视频）走父类原逻辑。
+    转换失败返回错误 ReadResult（模型可改走 execute），不抛异常。
+    """
+
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000):
+        if is_docling_supported(file_path):
+            from deepagents.backends.protocol import FileData, ReadResult
+
+            markdown, error = convert_document_or_error(file_path)
+            if error is not None:
+                return ReadResult(error=error)
+            if markdown is not None:
+                lines = markdown.splitlines()
+                return ReadResult(
+                    file_data=FileData(content=markdown, encoding="utf-8"),
+                    total_lines=len(lines),
+                    start_line=1,
+                    end_line=len(lines),
+                    next_offset=len(lines),
+                )
+        return super().read(file_path, offset=offset, limit=limit)
 
 
 def _skill_dirs(workspace_root: str) -> list[str]:

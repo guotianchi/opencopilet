@@ -12,6 +12,7 @@ dependencies = [
     "tavily-python>=0.5",
     "httpx>=0.27",
     "markdownify>=0.13",
+    "docling>=2.0",
 ]
 
 [build-system]
@@ -20,3 +21,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/opencopilet_harness"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
