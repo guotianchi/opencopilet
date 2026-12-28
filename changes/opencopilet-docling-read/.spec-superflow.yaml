@@ -2,10 +2,10 @@
 # Progress and legacy approvals. Recover missing evidence; never infer approval from artifact existence.
 
 # === Core state ===
-state: executing
+state: closing
 workflow: full
 workflow_variant: planned
-completion_outcome: null
+completion_outcome: verified
 completion_reason: null
 revision: null
 
@@ -28,7 +28,7 @@ target_branch: change/chat-file-transfer
 
 # === Metadata ===
 change_name: opencopilet-docling-read
-last_transition: 2026-12-28T07:50:06.181Z
+last_transition: 2026-12-28T08:05:35.808Z
 last_transition_from: null
 last_transition_to: null
 
