@@ -425,14 +425,20 @@ fn run_turn(
             }
             "tool_result" => {
                 let name = ev.name.clone().unwrap_or_default();
-                let mark = if ev.tool_ok.unwrap_or(true) { "✓" } else { "✗" };
+                let mark = if ev.tool_ok.or(ev.ok).unwrap_or(true) { "✓" } else { "✗" };
                 let result = ev.result.clone().unwrap_or_default();
                 let _ = answers.send((task_id, "info".into(), format!("{mark} {name}：{result}")));
                 // agent 写文件成功 → 只收集路径，不立即发卡片；
                 // done 时统一判定「最终文件」再展示，中间产物不进对话流。
-                if name == "write_file" && ev.tool_ok.unwrap_or(false) {
-                    if let Some(path) = extract_written_path(&result, &workspace_for_events) {
-                        produced_files.push((turn_file_counter, path));
+                // 注意：Python 侧 tool_result 的成功位字段名是 "ok"
+                //（events.py event_tool_result），protocol.rs 的 tool_ok
+                // 是历史遗留别名，始终为 None——必须回退读 ok。
+                if name == "write_file" {
+                    let success = ev.tool_ok.or(ev.ok).unwrap_or(false);
+                    if success {
+                        if let Some(path) = extract_written_path(&result, &workspace_for_events) {
+                            produced_files.push((turn_file_counter, path));
+                        }
                     }
                 }
             }

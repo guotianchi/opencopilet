@@ -373,7 +373,8 @@ fn harness_chat(
             }
             "tool_result" => {
                 let name = ev.name.clone().unwrap_or_default();
-                let ok = ev.tool_ok.unwrap_or(true);
+                // Python 侧 tool_result 的成功位字段名是 "ok"（非 tool_ok）。
+                let ok = ev.tool_ok.or(ev.ok).unwrap_or(true);
                 let mark = if ok { "✓" } else { "✗" };
                 let result = ev.result.clone().unwrap_or_default();
                 writeln!(err, "  {mark} {name}：{result}")?;
