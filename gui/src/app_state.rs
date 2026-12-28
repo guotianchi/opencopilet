@@ -815,7 +815,21 @@ impl AppState {
                     task.push_activity(icon, text.clone());
                 }
                 let message = match role.as_str() {
-                    "assistant" => ChatMessage::Assistant(text),
+                    "assistant" => {
+                        // 实时固化回答同样带文件标记行（[文件: 路径]）：
+                        // 剥离后只显示正文；卡片由紧随其后的 file 事件渲染。
+                        let (body, _) = split_file_marks(&text);
+                        if body.trim().is_empty() {
+                            // 回答正文为空（只有标记）：不推送空消息。
+                            if matches!(role.as_str(), "assistant" | "error") {
+                                task.running = false;
+                                task.running_since = None;
+                                task.activity.clear();
+                            }
+                            continue;
+                        }
+                        ChatMessage::Assistant(body)
+                    }
                     "error" => ChatMessage::Info(format!("错误：{text}")),
                     _ => ChatMessage::Info(text),
                 };

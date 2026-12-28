@@ -625,21 +625,26 @@ fn run_turn(
                 // 一个都没提到时回退为最后生成的 1 个文件。中间产物不进对话流。
                 let final_files = pick_final_files(&produced_files, &answer);
                 let mut file_marks = String::new();
+                let mut file_events: Vec<String> = Vec::new();
                 for path in final_files {
                     if reported_files.insert(path.clone()) {
                         // 持久化标记行：随回答进 checkpointer，重启后可重建卡片。
                         file_marks.push_str(&format!("\n[文件: {path}]\n"));
-                        let _ = answers.send((task_id, "file".into(), path));
+                        file_events.push(path);
                     }
                 }
-                // 终态：固化回答（stream 阶段的半成品已由 UI 替换）。
-                // 文件标记行附在回答尾部：展示层渲染为卡片，历史回放可重建。
+                // 先发固化回答（UI 拿它替换流式半成品；标记行由 UI 剥离，
+                // 不以文字渲染），再发 file 事件（卡片排在回答之后）。
+                // 顺序反了会把卡片插在半成品与固化之间，破坏半成品删除判定。
                 let mut persisted = answer;
                 if !file_marks.is_empty() {
-                    persisted.push('\n');
+                    persisted.push_str("\n\n");
                     persisted.push_str(file_marks.trim_end());
                 }
                 let _ = answers.send((task_id, "assistant".into(), persisted));
+                for path in file_events {
+                    let _ = answers.send((task_id, "file".into(), path));
+                }
                 return Ok(());
             }
             "error" => {
