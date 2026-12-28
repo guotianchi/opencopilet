@@ -349,6 +349,9 @@ fn run_turn(
     let mut sub_log = String::new();
     // 本轮已展示过的文件卡片路径（tool_result 主通道 + 兜底扫描去重）。
     let mut reported_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 本轮产生的文件（按产生顺序编号）：done 时判定「最终文件」后再展示。
+    let mut produced_files: Vec<(usize, String)> = Vec::new();
+    let mut turn_file_counter: usize = 0;
     // 本轮开始时刻（兜底扫描只认其后新增的文件）。
     let turn_start = std::time::SystemTime::now();
     // 取消置位后无事件的最长等待：LLM 非流式调用可能长时间不产生事件，
@@ -425,12 +428,11 @@ fn run_turn(
                 let mark = if ev.tool_ok.unwrap_or(true) { "✓" } else { "✗" };
                 let result = ev.result.clone().unwrap_or_default();
                 let _ = answers.send((task_id, "info".into(), format!("{mark} {name}：{result}")));
-                // agent 写文件成功 → 提取落盘路径，回传文件卡片事件。
+                // agent 写文件成功 → 只收集路径，不立即发卡片；
+                // done 时统一判定「最终文件」再展示，中间产物不进对话流。
                 if name == "write_file" && ev.tool_ok.unwrap_or(false) {
                     if let Some(path) = extract_written_path(&result, &workspace_for_events) {
-                        if reported_files.insert(path.clone()) {
-                            let _ = answers.send((task_id, "file".into(), path));
-                        }
+                        produced_files.push((turn_file_counter, path));
                     }
                 }
             }
@@ -606,19 +608,38 @@ fn run_turn(
                     let _ = answers.send((task_id, "info".into(), rest));
                     sub_log.clear();
                 }
-                // 兜底扫描：write_file 事件没带全路径或 agent 用 execute 生成
-                // 文件时，扫工作区找到本轮开始后新增的文件补发卡片。
-                for path in scan_new_files(&workspace_for_events, turn_start, &reported_files) {
-                    reported_files.insert(path.clone());
-                    let _ = answers.send((task_id, "file".into(), path));
-                }
-                // 终态：固化回答（stream 阶段的半成品已由 UI 替换）。
+                // 终态回答先拿到：最终文件判定要用它做「回答提及」匹配。
                 // final_answer 为空时回退用已累积的流文本，避免回答整体消失。
                 let answer = match ev.answer {
                     Some(a) if !a.is_empty() => a,
                     _ => streaming.clone(),
                 };
-                let _ = answers.send((task_id, "assistant".into(), answer));
+                // 兜底扫描：write_file 事件没带全路径或 agent 用 execute 生成
+                // 文件时，扫工作区找到本轮开始后新增的文件补进候选。
+                for path in scan_new_files(&workspace_for_events, turn_start, &reported_files) {
+                    reported_files.insert(path.clone());
+                    turn_file_counter += 1;
+                    produced_files.push((turn_file_counter, path));
+                }
+                // 只展示「最终文件」：回答文本中提到的文件（模型点名交付的）；
+                // 一个都没提到时回退为最后生成的 1 个文件。中间产物不进对话流。
+                let final_files = pick_final_files(&produced_files, &answer);
+                let mut file_marks = String::new();
+                for path in final_files {
+                    if reported_files.insert(path.clone()) {
+                        // 持久化标记行：随回答进 checkpointer，重启后可重建卡片。
+                        file_marks.push_str(&format!("\n[文件: {path}]\n"));
+                        let _ = answers.send((task_id, "file".into(), path));
+                    }
+                }
+                // 终态：固化回答（stream 阶段的半成品已由 UI 替换）。
+                // 文件标记行附在回答尾部：展示层渲染为卡片，历史回放可重建。
+                let mut persisted = answer;
+                if !file_marks.is_empty() {
+                    persisted.push('\n');
+                    persisted.push_str(file_marks.trim_end());
+                }
+                let _ = answers.send((task_id, "assistant".into(), persisted));
                 return Ok(());
             }
             "error" => {
@@ -628,6 +649,41 @@ fn run_turn(
             _ => {}
         }
     }
+}
+
+/// 从本轮产物中挑出「最终文件」：回答文本中提到的文件（按产生顺序）；
+/// 一个都没提到时回退为最后生成的 1 个文件（最新交付物）。
+///
+/// 提及匹配用文件名（不含目录），大小写不敏感——回答通常写
+/// 「已生成 report.csv」而非完整路径。
+fn pick_final_files(
+    produced: &[(usize, String)],
+    answer: &str,
+) -> Vec<String> {
+    if produced.is_empty() {
+        return Vec::new();
+    }
+    let answer_lower = answer.to_lowercase();
+    let mentioned: Vec<String> = produced
+        .iter()
+        .filter(|(_, path)| {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            !name.is_empty() && answer_lower.contains(&name)
+        })
+        .map(|(_, path)| path.clone())
+        .collect();
+    if !mentioned.is_empty() {
+        return mentioned;
+    }
+    // 回退：最后生成的 1 个文件（编号最大 = 最新交付物）。
+    let last = produced
+        .iter()
+        .max_by_key(|(seq, _)| *seq)
+        .map(|(_, path)| path.clone());
+    last.into_iter().collect()
 }
 
 /// 从 write_file 的 tool_result 文本提取工作区内落盘文件的绝对路径。
@@ -708,6 +764,47 @@ fn scan_new_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_final_files_prefers_mentioned_in_answer() {
+        let produced = vec![
+            (1, "/ws/inbox/step1.csv".to_string()),
+            (2, "/ws/inbox/step2_tmp.txt".to_string()),
+            (3, "/ws/report.csv".to_string()),
+        ];
+        // 回答提到 report.csv → 只出它
+        let got = pick_final_files(&produced, "已完成，最终结果在 report.csv 中。");
+        assert_eq!(got, vec!["/ws/report.csv".to_string()]);
+        // 回答提到多个 → 按产生顺序全出
+        let got = pick_final_files(
+            &produced,
+            "生成了 report.csv 和 step1.csv 两个交付文件。",
+        );
+        assert_eq!(
+            got,
+            vec!["/ws/inbox/step1.csv".to_string(), "/ws/report.csv".to_string()]
+        );
+    }
+
+    #[test]
+    fn pick_final_files_falls_back_to_last_produced() {
+        let produced = vec![
+            (1, "/ws/intermediate.md".to_string()),
+            (2, "/ws/final.pdf".to_string()),
+        ];
+        // 回答没提任何文件名 → 回退最后生成的 1 个
+        let got = pick_final_files(&produced, "任务完成，请查看结果。");
+        assert_eq!(got, vec!["/ws/final.pdf".to_string()]);
+        // 无产物 → 空
+        assert!(pick_final_files(&[], "完成").is_empty());
+    }
+
+    #[test]
+    fn pick_final_files_mention_uses_basename_case_insensitive() {
+        let produced = vec![(1, "/ws/Report.CSV".to_string())];
+        let got = pick_final_files(&produced, "结果已写入 report.csv。");
+        assert_eq!(got, vec!["/ws/Report.CSV".to_string()]);
+    }
 
     #[test]
     fn extract_written_path_finds_workspace_file() {

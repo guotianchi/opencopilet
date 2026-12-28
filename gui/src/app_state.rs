@@ -45,7 +45,7 @@ pub enum ChatMessage {
     User(String),
     Assistant(String),
     Info(String),
-    /// agent 生成的文件卡片（不持久化；历史回放无卡片）。
+    /// agent 生成的文件卡片（展示层不显示文字版标记行）。
     FileCard(ChatFileCard),
 }
 
@@ -58,14 +58,63 @@ pub struct ChatFileCard {
     pub path: String,
 }
 
+/// assistant 回答里的文件持久化标记行：`[文件: <绝对路径>]`。
+///
+/// run_turn 把它附在回答尾部随 checkpointer 落库；历史回放时解析成
+/// FileCard 卡片（标记行本身不作为文字展示）。前缀刻意用中文方括号
+/// 全角无关的 ASCII 形式，便于可靠解析。
+pub const FILE_MARK_PREFIX: &str = "[文件: ";
+
+/// 从回答文本拆出文件标记行：返回 (剥离标记后的正文, 文件路径列表)。
+pub fn split_file_marks(content: &str) -> (String, Vec<String>) {
+    let mut body = String::new();
+    let mut paths = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(FILE_MARK_PREFIX) {
+            if let Some(path) = rest.strip_suffix(']') {
+                let path = path.trim();
+                if !path.is_empty() {
+                    paths.push(path.to_string());
+                    continue; // 标记行不进正文
+                }
+            }
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    // 去掉剥离标记后尾部多余的空行（标记行常独占尾部若干行）。
+    while body.ends_with('\n') {
+        body.pop();
+    }
+    (body, paths)
+}
+
 impl ChatMessage {
-    /// 从服务端持久化消息重建（Info / FileCard 不持久化）。
-    fn from_task_message(msg: &TaskMessage) -> Option<Self> {
-        Some(match msg.role.as_str() {
-            "user" => ChatMessage::User(msg.content.clone()),
-            "assistant" => ChatMessage::Assistant(msg.content.clone()),
-            _ => return None,
-        })
+    /// 从服务端持久化消息重建。
+    ///
+    /// assistant 消息尾部若带文件标记行（`[文件: 路径]`），标记行剥离后
+    /// 正文重建为 Assistant，标记重建为 FileCard（重启后卡片仍存在）。
+    fn from_task_message(msg: &TaskMessage) -> Option<Vec<Self>> {
+        match msg.role.as_str() {
+            "user" => Some(vec![ChatMessage::User(msg.content.clone())]),
+            "assistant" => {
+                let (body, paths) = split_file_marks(&msg.content);
+                let mut out = Vec::new();
+                if !body.trim().is_empty() {
+                    out.push(ChatMessage::Assistant(body));
+                }
+                out.extend(paths.into_iter().map(|path| {
+                    let name = std::path::Path::new(&path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.clone());
+                    ChatMessage::FileCard(ChatFileCard { name, path })
+                }));
+                if out.is_empty() { None } else { Some(out) }
+            }
+            _ => None,
+        }
     }
 }
 
@@ -364,8 +413,8 @@ impl AppState {
                         activity: Vec::new(),
                     };
                     for msg in &messages {
-                        if let Some(m) = ChatMessage::from_task_message(msg) {
-                            app_task.messages.push(m);
+                        if let Some(msgs) = ChatMessage::from_task_message(msg) {
+                            app_task.messages.extend(msgs);
                         }
                     }
                     self.tasks.push(app_task);
@@ -1298,6 +1347,47 @@ pub(crate) mod tests {
             Some(ChatMessage::FileCard(card)) if card.name == "result.csv"
         ));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn split_file_marks_extracts_and_strips() {
+        let content = "任务完成。\n\n结果如下：\n[文件: /ws/report.csv]\n[文件: /ws/summary.pdf]";
+        let (body, paths) = split_file_marks(content);
+        assert_eq!(body, "任务完成。\n\n结果如下：");
+        assert_eq!(paths, vec!["/ws/report.csv", "/ws/summary.pdf"]);
+        // 无标记 → 原文与空列表
+        let (body, paths) = split_file_marks("普通回答");
+        assert_eq!(body, "普通回答");
+        assert!(paths.is_empty());
+        // 畸形标记（无 ] 或空路径）不解析，原样保留
+        let (body, _) = split_file_marks("[文件: /a.txt\n普通 [文件: ] 行");
+        assert!(body.contains("[文件: /a.txt"));
+    }
+
+    #[test]
+    fn from_task_message_rebuilds_file_cards_after_restart() {
+        // 模拟 checkpointer 持久化的 assistant 消息（含标记行）
+        let msg = TaskMessage {
+            role: "assistant".to_string(),
+            content: "已生成报告。\n[文件: /ws/report.csv]".to_string(),
+        };
+        let rebuilt = ChatMessage::from_task_message(&msg).unwrap();
+        assert_eq!(rebuilt.len(), 2);
+        assert!(matches!(&rebuilt[0], ChatMessage::Assistant(t) if t == "已生成报告。"));
+        assert!(matches!(
+            &rebuilt[1],
+            ChatMessage::FileCard(c) if c.name == "report.csv" && c.path == "/ws/report.csv"
+        ));
+        // 纯文本消息行为不变
+        let plain = TaskMessage { role: "assistant".into(), content: "你好".into() };
+        let rebuilt = ChatMessage::from_task_message(&plain).unwrap();
+        assert_eq!(rebuilt.len(), 1);
+        // user 消息不解析标记
+        let user = TaskMessage { role: "user".into(), content: "[文件: /x.csv]".into() };
+        assert!(matches!(
+            ChatMessage::from_task_message(&user).unwrap()[0],
+            ChatMessage::User(_)
+        ));
     }
 }
 
