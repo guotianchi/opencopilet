@@ -276,6 +276,18 @@ fn model_error_hint(raw: &str, model: &ModelSpec) -> String {
 }
 
 /// 跑一轮对话：发 chat 请求、消费事件流到 done/error。
+/// 卡片链路诊断日志：追加到 /tmp/opencopilet-card-diag.log（临时排查用）。
+fn diag_log(line: String) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/opencopilet-card-diag.log")
+    {
+        let _ = writeln!(f, "{}", line);
+    }
+}
+
 fn run_turn(
     answers: &Sender<AnswerEvent>,
     confirms: &Sender<ConfirmRequest>,
@@ -435,9 +447,13 @@ fn run_turn(
                 // 是历史遗留别名，始终为 None——必须回退读 ok。
                 if name == "write_file" {
                     let success = ev.tool_ok.or(ev.ok).unwrap_or(false);
+                    diag_log(format!("[card-diag] write_file tool_result: ok={success:?} tool_ok={:?} ev_ok={:?} result={result:?}", ev.tool_ok, ev.ok));
                     if success {
                         if let Some(path) = extract_written_path(&result, &workspace_for_events) {
+                            diag_log(format!("[card-diag] 收集: {path}"));
                             produced_files.push((turn_file_counter, path));
+                        } else {
+                            diag_log(format!("[card-diag] 提取路径失败: {result}"));
                         }
                     }
                 }
@@ -622,14 +638,18 @@ fn run_turn(
                 };
                 // 兜底扫描：write_file 事件没带全路径或 agent 用 execute 生成
                 // 文件时，扫工作区找到本轮开始后新增的文件补进候选。
+                // 注意：scan_new_files 只用 reported 过滤「已展示」，这里
+                // **不能**把扫描结果写进 reported——否则下面 final 循环的
+                // reported.insert 会返回 false，卡片事件被吞（实测根因）。
                 for path in scan_new_files(&workspace_for_events, turn_start, &reported_files) {
-                    reported_files.insert(path.clone());
+                    diag_log(format!("[card-diag] 扫描补进: {path}"));
                     turn_file_counter += 1;
                     produced_files.push((turn_file_counter, path));
                 }
                 // 只展示「最终文件」：回答文本中提到的文件（模型点名交付的）；
                 // 一个都没提到时回退为最后生成的 1 个文件。中间产物不进对话流。
                 let final_files = pick_final_files(&produced_files, &answer);
+                diag_log(format!("[card-diag] produced={:?} final={:?}", produced_files, final_files));
                 let mut file_marks = String::new();
                 let mut file_events: Vec<String> = Vec::new();
                 for path in final_files {
