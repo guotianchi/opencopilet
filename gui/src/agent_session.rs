@@ -10,7 +10,7 @@ use std::sync::{Arc, mpsc::Sender};
 
 use anyhow::Context;
 use opencopilet_agent::harness::{
-    ChatMessage, ChatRequest, EventPoll, HarnessService, ModelSpec, StopConditions,
+    ChatMessage, ChatRequest, HarnessEvent, HarnessService, ModelSpec, StopConditions,
     storage_client,
 };
 use opencopilet_common::config;
@@ -34,7 +34,13 @@ pub struct ChatRequest_ {
     pub cancel: Arc<AtomicBool>,
 }
 
-/// 全局共享常驻服务：首个 Agent 会话启动，进程退出随 Drop 清理。
+/// 全局共享常驻服务 + 中央分发器：多任务并行的事件多路复用。
+///
+/// 结构：一条 Python 常驻服务连接，专职分发线程持有它循环收事件，
+/// 按 req.id 把事件投递到对应请求的 per-request channel；run_turn 从
+/// 自己的 channel 收事件（不再独占连接）。管理动作（task.*）走旁路
+/// channel + 超时，与长轮次并发互不阻塞——这是「执行中任务卡死新建/
+/// 其它任务」卡死问题的修复核心。
 type SharedService = std::sync::Arc<std::sync::Mutex<Option<HarnessService>>>;
 
 static SERVICE: std::sync::OnceLock<SharedService> = std::sync::OnceLock::new();
@@ -43,23 +49,58 @@ fn shared_service() -> &'static SharedService {
     SERVICE.get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(None)))
 }
 
-/// 取或启动常驻服务；失败返回错误文本（GUI 降级横幅）。
-fn ensure_service() -> Result<(), String> {
+/// 分发线程存活标志：服务 EOF / 读线程异常时置 false，供 ensure_dispatcher
+/// 检测并重建服务（否则静态里永远握着死连接，GUI 永久失联）。
+static DISPATCHER_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// req.id 全局计数器：同毫秒内多个请求不碰撞（task_id 已在 id 里，但
+/// 同一任务「排队中」的第二个请求仍会同 task_id+millis，counter 兜底）。
+static REQ_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_req_id(task_id: u64) -> String {
+    let n = REQ_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    format!("req-{task_id}-{ms}-{n}")
+}
+
+/// 单个请求的接收端：run_turn / with_service 各持有一个，从分发线程收自己
+/// 的事件。发送端在分发线程的注册表里，请求结束（done/error/丢弃）时注销。
+type ReqRx = std::sync::mpsc::Receiver<HarnessEvent>;
+/// 分发线程侧的发送端 + 注册表条目。
+type ReqTx = std::sync::mpsc::Sender<HarnessEvent>;
+
+/// 注册表：req.id → 发送端。分发线程独占（Mutex 只护插入/移除）。
+type Registry = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ReqTx>>>;
+
+fn registry() -> &'static Registry {
+    static REG: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())))
+}
+
+/// 启动（或复用）常驻服务 + 分发线程。成功后所有事件都由分发线程路由。
+///
+/// 返回 true 表示服务可用（新建或已存活的连接）；false 表示启动失败。
+fn ensure_dispatcher() -> Result<(), String> {
     // 测试模式：不起真实 Python 服务（OPENCOPILET_NO_HARNESS=1）。
-    // 必须先于 ping 复用检查：静态里可能有前序遗留的活服务，不能绕过本开关。
     if std::env::var("OPENCOPILET_NO_HARNESS").as_deref() == Ok("1") {
         return Err("测试模式：Harness 服务已禁用".into());
     }
     let mut guard = shared_service().lock().unwrap_or_else(|e| e.into_inner());
-    // 已有连接先 ping；ping 失败丢掉重建（崩溃恢复）。
-    if let Some(svc) = guard.as_mut() {
-        if svc.ping() {
-            return Ok(());
-        }
-        *guard = None;
+    // 已有连接先确认「子进程存活 + 分发线程存活」；任一失效则清掉重建
+    // （恢复旧 ensure_service 的崩溃重启语义）。
+    if guard.as_mut().is_some_and(|svc| svc.is_running())
+        && DISPATCHER_ALIVE.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Ok(());
     }
+    *guard = None;
+    DISPATCHER_ALIVE.store(false, std::sync::atomic::Ordering::Release);
     let mut svc = HarnessService::start().map_err(|e| format!("{e:#}"))?;
     // serve 启动含 langchain import（约 2s）；ping 宽限 60s。
+    // ping 走 manage()（读线程 channel），必须在分发线程接管前完成。
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         if svc.ping() {
@@ -70,20 +111,178 @@ fn ensure_service() -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
+    // 分发线程接管：从读线程 channel 收事件，按 id 投递到注册表。
+    // EOF/错误时清空注册表（所有等待方收到 Disconnected → 报「服务退出」）。
+    let reg = registry().clone();
+    let ev_rx = svc.take_event_rx();
+    // 先置存活（持锁期间无外部请求），再 spawn：避免分发线程先 EOF 置 false、
+    // 随后被这里的 store(true) 覆盖成「假活」。
+    DISPATCHER_ALIVE.store(true, std::sync::atomic::Ordering::Release);
+    if let Err(e) = std::thread::Builder::new()
+        .name("harness-dispatcher".into())
+        .spawn(move || loop {
+            match ev_rx.recv() {
+                Ok(Ok(Some(ev))) => {
+                    let tx = reg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&ev.id)
+                        .cloned();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(ev); // 接收端已丢弃（超时/取消）→ 忽略
+                    }
+                    // 无注册的事件（过期取消的确认回执等）直接丢弃。
+                }
+                _ => {
+                    // 服务 EOF / 读线程错误 / 通道断开：断开所有等待方，
+                    // 并标记分发器已死，下次请求会重建服务与分发线程。
+                    DISPATCHER_ALIVE.store(false, std::sync::atomic::Ordering::Release);
+                    reg.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    break;
+                }
+            }
+        })
+    {
+        DISPATCHER_ALIVE.store(false, std::sync::atomic::Ordering::Release);
+        return Err(e.to_string());
+    }
     *guard = Some(svc);
     Ok(())
 }
 
-/// 借出共享服务执行一个管理动作（task.* 等）。
+/// 注册一个请求 id，返回接收端。必须在持有 send 锁的窗口内调用（见 dispatch_send）。
+fn register_req(req_id: &str) -> (ReqRx, ReqTx) {
+    let (tx, rx) = std::sync::mpsc::channel::<HarnessEvent>();
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(req_id.to_string(), tx.clone());
+    (rx, tx)
+}
+
+/// 注销请求（轮次结束 / 超时 / 取消后调用，防止注册表泄漏）。
+fn unregister_req(req_id: &str) {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(req_id);
+}
+
+/// 借出共享服务发送一行请求（chat / manage / cancel / confirm_response），
+/// 返回请求 id。发送锁只包住「写 stdin + 注册表登记」这一瞬，事件由分发
+/// 线程路由——这是与旧「全轮持锁」的本质区别。
+fn dispatch_send(f: impl FnOnce(&mut HarnessService, &str) -> anyhow::Result<()>, req_id: &str) -> anyhow::Result<ReqRx> {
+    let (rx, _tx) = {
+        // 注册先行：Python 响应可能快于发送返回（管理动作）。
+        let (rx, tx) = register_req(req_id);
+        let mut guard = shared_service().lock().unwrap_or_else(|e| e.into_inner());
+        let svc = guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Harness 服务不可用"))?;
+        match f(svc, req_id) {
+            Ok(()) => (rx, tx),
+            Err(e) => {
+                unregister_req(req_id);
+                return Err(e);
+            }
+        }
+    };
+    Ok(rx)
+}
+
+/// 管理动作统一入口：发请求（借发送锁）→ 按超时收自己的 result 事件。
 ///
-/// 服务未运行时先启动（含 60s ping 宽限）；失败透传错误给调用方降级。
-pub fn with_service<T>(f: impl FnOnce(&mut HarnessService) -> anyhow::Result<T>) -> anyhow::Result<T> {
-    ensure_service().map_err(anyhow::Error::msg)?;
-    let mut guard = shared_service().lock().unwrap_or_else(|e| e.into_inner());
-    let svc = guard
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("Harness 服务不可用"))?;
-    f(svc)
+/// timeout 到仍无 result：报「服务忙」（并行轮次不阻塞管理动作的确定性）。
+fn manage_call(
+    action: &str,
+    payload: Option<serde_json::Value>,
+    timeout: std::time::Duration,
+) -> anyhow::Result<HarnessEvent> {
+    ensure_dispatcher().map_err(anyhow::Error::msg)?;
+    let req_id = next_req_id(0);
+    let rx = dispatch_send(
+        |svc, id| {
+            let req = ChatRequest::manage(id, action, payload);
+            svc.send(&req)
+        },
+        &req_id,
+    )?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            unregister_req(&req_id);
+            anyhow::bail!("管理动作 {action} 超时（服务忙或无响应）");
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(ev) if ev.kind == "result" || ev.kind == "error" => {
+                unregister_req(&req_id);
+                return Ok(ev);
+            }
+            Ok(_ev) => continue, // 过程事件（管理动作不应有，保守跳过）
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                unregister_req(&req_id);
+                anyhow::bail!("管理动作 {action} 超时（服务忙或无响应）");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                unregister_req(&req_id);
+                anyhow::bail!("Harness 服务意外退出");
+            }
+        }
+    }
+}
+
+/// GUI 侧管理动作传输：实现 storage_client::ManageTransport，事件经分发线程。
+pub struct DispatcherTransport;
+
+impl opencopilet_agent::harness::storage_client::ManageTransport for DispatcherTransport {
+    fn manage_call(&mut self, action: &str, payload: Option<serde_json::Value>) -> anyhow::Result<HarnessEvent> {
+        manage_call(action, payload, std::time::Duration::from_secs(10))
+    }
+}
+
+/// 借出分发传输执行一个管理动作（替代旧 with_service；调用方零改动迁移：
+/// `with_service(|svc| storage_client::task_list(svc))` → `with_dispatch(|t| task_list(t))`）。
+pub fn with_dispatch<T>(f: impl FnOnce(&mut DispatcherTransport) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let mut t = DispatcherTransport;
+    f(&mut t)
+}
+
+/// 并行轮次上限：同时最多 3 个 chat 轮次，超出在会话线程排队。
+const CHAT_CONCURRENCY: usize = 3;
+
+/// 并行许可计数器（Mutex<usize> 即可：acquire 占一个名额，drop 归还）。
+static CHAT_PERMITS: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<usize>>> =
+    std::sync::OnceLock::new();
+
+fn chat_permits() -> &'static std::sync::Arc<std::sync::Mutex<usize>> {
+    CHAT_PERMITS.get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(CHAT_CONCURRENCY)))
+}
+
+/// 占用一个并行名额；无余量时自旋等待（会话线程阻塞排队）。
+///
+/// 排队期间监听取消标志：用户点「停止」立即返回 false，不再干等其它
+/// 任务让出名额（否则取消要等一个完整轮次结束才生效）。
+fn acquire_chat_permit(cancel: &AtomicBool) -> bool {
+    loop {
+        {
+            let mut n = chat_permits().lock().unwrap_or_else(|e| e.into_inner());
+            if *n > 0 {
+                *n -= 1;
+                return true;
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// 归还并行名额。
+fn release_chat_permit() {
+    let mut n = chat_permits().lock().unwrap_or_else(|e| e.into_inner());
+    *n = (*n + 1).min(CHAT_CONCURRENCY);
 }
 
 /// 按模型名取三件套（model_name=None 时用配置第一个）。
@@ -139,7 +338,7 @@ impl AgentSession {
         task_id: u64,
     ) -> anyhow::Result<Self> {
         // 服务可用性提前暴露：spawn 失败走现有「会话启动失败」Info 路径。
-        ensure_service().map_err(anyhow::Error::msg)?;
+        ensure_dispatcher().map_err(anyhow::Error::msg)?;
         let model_name_snapshot = model_name.map(str::to_string);
         let model_name = model_name_snapshot.clone();
 
@@ -276,6 +475,15 @@ fn model_error_hint(raw: &str, model: &ModelSpec) -> String {
     )
 }
 
+/// 并行名额守卫：Drop 时归还（run_turn 任意退出路径都释放）。
+struct PermitGuard;
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        release_chat_permit();
+    }
+}
+
 /// 跑一轮对话：发 chat 请求、消费事件流到 done/error。
 fn run_turn(
     answers: &Sender<AnswerEvent>,
@@ -320,8 +528,19 @@ fn run_turn(
         .unwrap_or_else(|_| std::env::temp_dir().join(format!("task-{task_id}")).to_string_lossy().into_owned());
     let workspace_for_events = workspace.clone();
 
+    // 并发上限：超出 3 个并行轮次时排队。排队期间该任务 UI 保持
+    // 「排队中」提示；拿不到名额不发请求，LLM 端点不被同时打爆。
+    // queued 事件先于闸门发出，UI 侧任务行据此显示排队旋转图标。
+    let _ = answers.send((task_id, "queued".into(), String::new()));
+    if !acquire_chat_permit(cancel) {
+        let _ = answers.send((task_id, "assistant".into(), "⏹ 已停止（排队中取消）".into()));
+        return Ok(());
+    }
+    let _permit_guard = PermitGuard;
+    let _ = answers.send((task_id, "info".into(), "▶ 开始执行".into()));
+
     let req = ChatRequest::chat(
-        format!("req-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()),
+        next_req_id(task_id),
         model.clone(),
         vec![ChatMessage {
             role: "user".into(),
@@ -336,15 +555,16 @@ fn run_turn(
     )
     .with_execution_mode(execution_mode);
 
-    // 整个轮次独占共享连接（事件流 + 确认回传都走它）。
-    let svc_arc = shared_service().clone();
-    let mut svc_guard = svc_arc.lock().unwrap_or_else(|e| e.into_inner());
-    {
-        let svc = svc_guard
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Harness 服务不可用"))?;
-        svc.send(&req).context("发送 chat 请求失败")?;
-    }
+    // 发送（瞬时持有发送锁）→ 注册 per-req 接收端；事件由中央分发线程
+    // 按 req.id 投递到 rx。整个轮次不再独占连接——这是多任务并行的核心。
+    let ev_rx = dispatch_send(
+        |svc, id| {
+            let req = ChatRequest { id: id.to_string(), ..req };
+            svc.send(&req)
+        },
+        &req.id,
+    )
+    .context("发送 chat 请求失败")?;
 
     // 流式消费：token 追加「正在生成」的 assistant 消息，过程事件打 Info。
     let mut streaming = String::new();
@@ -370,9 +590,16 @@ fn run_turn(
         // 2) 再发「⏹ 已停止」终态消息，UI 收到后才把按钮恢复为「发送」。
         // 服务 hang 住时事件也停了，这里再兜底发一条终止消息，按钮不会永久卡死。
         if cancel.load(Ordering::Relaxed) {
-            if let Some(svc) = svc_guard.as_mut() {
-                let _ = svc.send_cancel(&req.id);
-            }
+            // cancel 行经发送锁瞬时发出，不影响其它任务的事件流。
+            // 注意：dispatch_send 的第二个参数只是注册表占位键（发出后
+            // 立即注销）；协议行必须带 Python 侧 active_bridges 使用的 req.id，
+            // 否则确认响应会被 Python 静默丢弃、任务卡死在 confirm._ask。
+            let _ = dispatch_send(
+                |svc, _| svc.send_cancel(&req.id),
+                &format!("cancel-{}", req.id),
+            );
+            // send_cancel 不产生事件，但注册表会留下条目；立即注销。
+            unregister_req(&format!("cancel-{}", req.id));
             // 首次发现取消起计时；硬超时内无终止事件则放弃等待。
             let deadline_passed = since_cancel
                 .get_or_insert(std::time::Instant::now())
@@ -385,22 +612,15 @@ fn run_turn(
         } else {
             since_cancel = None;
         }
-        // 带超时读取：长超时期间无事件（LLM 慢/无输出）也能回头检查取消标志。
-        let ev = {
-            let svc = svc_guard
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("Harness 服务不可用"))?;
-            match svc.poll_event(std::time::Duration::from_millis(250)) {
-                EventPoll::Event(item) => match item? {
-                    Some(ev) => ev,
-                    None => anyhow::bail!("Harness 服务意外退出（EOF）"),
-                },
-                EventPoll::Timeout => continue,
+        // 从本请求的 per-req channel 收事件（分发线程按 req.id 投递）。
+        // 带超时读取：长超时期间无事件也能回头检查取消标志。
+        let ev = match ev_rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok(ev) => ev,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("Harness 服务意外退出（事件通道断开）");
             }
         };
-        if ev.id != req.id {
-            continue; // 其它请求的事件
-        }
         match ev.kind.as_str() {
             "token" => {
                 if let Some(t) = ev.text {
@@ -570,11 +790,11 @@ fn run_turn(
                 // 「本次始终允许」已生效：后续确认全部自动放行，不再弹条。
                 if always_allow {
                     let _ = answers.send((task_id, "info".into(), format!("☑ 已放行（本轮始终允许）：{summary}")));
-                    let svc = svc_guard
-                        .as_mut()
-                        .ok_or_else(|| anyhow::anyhow!("Harness 服务不可用"))?;
-                    svc.send_confirm_response(&req.id, &confirm_id, true)
-                        .context("发送确认回传失败")?;
+                    let _ = dispatch_send(
+                        |svc, _| svc.send_confirm_response(&req.id, &confirm_id, true),
+                        &format!("confirm-{}-{confirm_id}", req.id),
+                    );
+                    unregister_req(&format!("confirm-{}-{confirm_id}", req.id));
                     continue;
                 }
                 // 发确认请求到界面，阻塞等用户点击。等待期间也响应停止：
@@ -605,12 +825,14 @@ fn run_turn(
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                // 协议允许：确认挂起期间该请求无后续事件，此时写回传是安全的。
-                let svc = svc_guard
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("Harness 服务不可用"))?;
-                svc.send_confirm_response(&req.id, &confirm_id, allow)
-                    .context("发送确认回传失败")?;
+                // 确认回传经发送锁瞬时发出（confirm_response 行无事件响应）。
+                let confirm_key = format!("confirm-{}-{confirm_id}", req.id);
+                dispatch_send(
+                    |svc, _| svc.send_confirm_response(&req.id, &confirm_id, allow),
+                    &confirm_key,
+                )
+                .context("发送确认回传失败")?;
+                unregister_req(&confirm_key);
             }
             "done" => {
                 // 子任务日志残行冲刷。
@@ -658,9 +880,11 @@ fn run_turn(
                 // 这里把带标记版本覆写回线程的最后一条 AIMessage，重启后
                 // from_task_message 才能解析出文件卡片。失败只降级为
                 // 「重启后无卡片」，不影响本轮展示。
-                if let Some(svc) = svc_guard.as_mut() {
-                    let _ = storage_client::task_update_answer(svc, task_id, &persisted);
-                }
+                // 回写经分发器旁路（管理动作，10s 超时）；失败只降级为
+                // 「重启后无卡片」，不影响本轮展示。
+                let _ = with_dispatch(|t| {
+                    storage_client::task_update_answer(t, task_id, &persisted)
+                });
                 // 先发固化回答（UI 拿它替换流式半成品；标记行由 UI 剥离，
                 // 不以文字渲染），再发 file 事件（卡片排在回答之后）。
                 // 顺序反了会把卡片插在半成品与固化之间，破坏半成品删除判定。
@@ -668,6 +892,7 @@ fn run_turn(
                 for path in file_events {
                     let _ = answers.send((task_id, "file".into(), path));
                 }
+                unregister_req(&req.id);
                 return Ok(());
             }
             "error" => {
@@ -679,11 +904,34 @@ fn run_turn(
     }
 }
 
+/// 生成脚本等中间源码扩展名：点名与回退选「最终文件」时都优先排除，
+/// 避免把生成用的临时脚本当成交付物卡片（用户要脚本时仍会命中全为脚本的分支）。
+fn is_helper_source(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "py" | "js" | "mjs" | "cjs" | "ts" | "sh" | "bash" | "zsh" | "rb" | "pl"
+    )
+}
+
 /// 从本轮产物中挑出「最终文件」：回答文本中提到的文件（按产生顺序）；
-/// 一个都没提到时回退为最后生成的 1 个文件（最新交付物）。
+/// 一个都没提到时回退为最后生成的 1 个非脚本文件（最新交付物）。
 ///
 /// 提及匹配用文件名（不含目录），大小写不敏感——回答通常写
 /// 「已生成 report.csv」而非完整路径。
+///
+/// 点名结果里常混有两类非交付物：生成脚本（模型爱补一行
+/// 「生成脚本：build_deck.js」）与中间资料（回答末尾爱挂一节
+/// 「## 配套文件」列大纲/文案/原始数据）。处理分两级：
+/// 1. 按「提及行语境」过滤：提及所在行/紧邻标题带「配套|大纲|文案|草稿|
+///    原始|中间|数据|参考|脚本」等词视为中间产物；带「交付|成品|最终|
+///    结果|生成」视为交付物。两级都空时才退回全部点名。
+/// 2. 语境过滤后剩余的再剔除非脚本；被点名的全是脚本（用户就是要脚本）
+///    时才原样返回。
 fn pick_final_files(
     produced: &[(usize, String)],
     answer: &str,
@@ -704,37 +952,139 @@ fn pick_final_files(
         .map(|(_, path)| path.clone())
         .collect();
     if !mentioned.is_empty() {
-        return mentioned;
+        let deliverables: Vec<String> = mentioned
+            .iter()
+            .filter(|p| is_mentioned_as_deliverable(p, answer))
+            .cloned()
+            .collect();
+        let pool = if deliverables.is_empty() { &mentioned } else { &deliverables };
+        let non_helper: Vec<String> = pool
+            .iter()
+            .filter(|p| !is_helper_source(p))
+            .cloned()
+            .collect();
+        let pool = if non_helper.is_empty() { pool } else { &non_helper };
+        return pool.clone();
     }
-    // 回退：最后生成的 1 个文件（编号最大 = 最新交付物）。
-    let last = produced
+    // 回退：优先在「非脚本产物」里取最后生成的 1 个；若全是脚本（例如用户
+    // 就是要求写脚本），才从脚本里取，避免把生成 docx/pptx 的辅助脚本展示为卡片。
+    let non_helper: Vec<&(usize, String)> = produced
         .iter()
+        .filter(|(_, path)| !is_helper_source(path))
+        .collect();
+    let pool = if non_helper.is_empty() {
+        produced.iter().collect::<Vec<_>>()
+    } else {
+        non_helper
+    };
+    let last = pool
+        .into_iter()
         .max_by_key(|(seq, _)| *seq)
         .map(|(_, path)| path.clone());
     last.into_iter().collect()
 }
 
-/// 从 write_file 的 tool_result 文本提取落盘文件的**绝对路径**。
+/// 文件提及行的语境分类：该文件在回答里是按「交付物」还是「中间资料」
+/// 提及的。
 ///
-/// deepagents 成功回包形如 `Updated file <路径>`，路径可能是相对工作区的
-/// （实测 `hello.txt`、`out/report.md`）也可能是绝对路径。策略：
-/// 1. 文本里出现工作区前缀的绝对路径且真实存在 → 直接用；
-/// 2. `Updated file <path>` 模式 → 拼到 workspace 下，存在即用；
-/// 3. 都不行 → None（兜底扫描会补）。
-fn extract_written_path(result: &str, workspace: &str) -> Option<String> {
-    let ws = std::path::Path::new(workspace);
-    // 1) 结果里出现 workspace 前缀的绝对路径。
-    for token in result.split(|c: char| c.is_whitespace() || c == '`' || c == '"' || c == '\'') {
-        let t = token.trim_end_matches(|c: char| c == ',' || c == ')' || c == '：' || c == ':');
-        if t.starts_with(workspace) && std::path::Path::new(t).is_file() {
-            return Some(t.to_string());
+/// 找到文件名出现的每一处，取该行与向上最近的 Markdown 标题行合并成
+/// 语境文本：命中「中间语境词」（配套|大纲|文案|草稿|原始|中间|脚本|
+/// 参考|素材）的语境按中间产物论；余下语境命中「交付|成品|最终|结果|
+/// 生成」或无关键词（中性提及，如「report.csv 已就绪」）都算交付语境。
+/// 判定：一处中间语境都无 → 交付物；每处提及都落在中间语境 → 中间产物；
+/// 两类语境混有时以交付语境为准（模型常在交付小节之后再补一节配套清单）。
+fn is_mentioned_as_deliverable(path: &str, answer: &str) -> bool {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return true;
+    }
+    const AUX_WORDS: [&str; 9] = [
+        "配套", "大纲", "文案", "草稿", "原始", "中间", "脚本", "参考", "素材",
+    ];
+    const DELIVER_WORDS: [&str; 5] = ["交付", "成品", "最终", "结果", "生成"];
+    let mut saw_aux = false;
+    let mut saw_other = false;
+    for ctx in mention_contexts(answer, &name) {
+        let ctx_lower = ctx.to_lowercase();
+        if AUX_WORDS.iter().any(|w| ctx_lower.contains(w)) {
+            saw_aux = true;
+            continue;
+        }
+        saw_other = true;
+        if DELIVER_WORDS.iter().any(|w| ctx_lower.contains(w)) {
+            return true;
         }
     }
-    // 2) "Updated file <path>"（或含路径的任意尾行）→ 相对路径拼 workspace。
-    for token in result.split_whitespace() {
-        let candidate = ws.join(token);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
+    // 交付/中性语境存在 → 交付物（混合时以交付语境为准）；
+    // 每处提及都落在中间语境 → 排除；无任何可判语境 → 保守展示。
+    saw_other || !saw_aux
+}
+
+/// 收集 `name` 在 `answer` 中每处提及的语境：提及行 + 向上最近的
+/// Markdown 标题行（`#` 开头），拼接为一段语境文本。
+fn mention_contexts(answer: &str, name_lower: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut last_heading: Option<String> = None;
+    for line in answer.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            last_heading = Some(trimmed.to_string());
+        }
+        if trimmed.to_lowercase().contains(name_lower) {
+            let mut ctx = String::new();
+            if let Some(h) = &last_heading {
+                ctx.push_str(h);
+                ctx.push('\n');
+            }
+            ctx.push_str(trimmed);
+            out.push(ctx);
+        }
+    }
+    out
+}
+
+/// 把候选路径限制在任务工作区内：规范化后必须位于 workspace 且是真实文件。
+///
+/// 注意：Rust 的 `Path::join` 遇到绝对路径会直接返回该绝对路径，旧实现因此
+/// 放行了 `/Users/.../generate_xxx.py` 这类工作区外路径，导致文件卡片指向
+/// 辅助脚本而非真正产物。这里先用 canonicalize 做包含性校验，再返回原始路径
+/// 形式（与 scan_new_files 一致，保证 reported_files 去重稳定）。
+fn resolve_in_workspace(ws: &std::path::Path, candidate: &std::path::Path) -> Option<String> {
+    let root = ws.canonicalize().ok()?;
+    let full = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        ws.join(candidate)
+    };
+    let real = full.canonicalize().ok()?;
+    if !real.starts_with(&root) || !real.is_file() {
+        return None;
+    }
+    Some(full.to_string_lossy().into_owned())
+}
+
+/// 从 write_file 的 tool_result 文本提取落盘文件的**工作区内绝对路径**。
+///
+/// deepagents 成功回包形如 `Updated file <路径>`，路径可能是相对工作区的
+/// （实测 `hello.txt`、`out/report.md`）也可能是工作区内的绝对路径。
+/// 任何逃逸到工作区外的路径（桌面/HOME 根目录/.. 穿越）一律忽略，
+/// 由 Python 侧工作区写约束阻止其产生。
+fn extract_written_path(result: &str, workspace: &str) -> Option<String> {
+    let ws = std::path::Path::new(workspace);
+    for token in result.split(|c: char| {
+        c.is_whitespace() || c == '`' || c == '"' || c == '\''
+    }) {
+        let t = token.trim_end_matches(|c: char| {
+            c == ',' || c == ')' || c == '：' || c == ':'
+        });
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(found) = resolve_in_workspace(ws, std::path::Path::new(t)) {
+            return Some(found);
         }
     }
     None
@@ -825,6 +1175,79 @@ mod tests {
     }
 
     #[test]
+    fn pick_final_files_mention_drops_helper_script() {
+        // 回归：回答在交付物下补「生成脚本：build_deck.js」→ 脚本不算交付物。
+        let produced = vec![
+            (1, "/ws/task-4/build_deck.js".to_string()),
+            (2, "/ws/task-4/财经热点速递.pptx".to_string()),
+        ];
+        let got = pick_final_files(
+            &produced,
+            "交付文件：task-4/财经热点速递.pptx\n生成脚本：task-4/build_deck.js",
+        );
+        assert_eq!(got, vec!["/ws/task-4/财经热点速递.pptx".to_string()]);
+
+        // 被点名的全是脚本（用户就是要脚本）→ 原样保留。
+        let produced = vec![
+            (1, "/ws/build_deck.js".to_string()),
+            (2, "/ws/helper.py".to_string()),
+        ];
+        let got = pick_final_files(
+            &produced,
+            "脚本已写好：build_deck.js 与 helper.py",
+        );
+        assert_eq!(
+            got,
+            vec!["/ws/build_deck.js".to_string(), "/ws/helper.py".to_string()]
+        );
+
+        // 点名只提到脚本、非脚本未被点名 → 也保留脚本（点名优先于回退推断）。
+        let produced = vec![
+            (1, "/ws/build_deck.js".to_string()),
+            (2, "/ws/deck.pptx".to_string()),
+        ];
+        let got = pick_final_files(&produced, "脚本在 build_deck.js");
+        assert_eq!(got, vec!["/ws/build_deck.js".to_string()]);
+    }
+
+    #[test]
+    fn pick_final_files_drops_auxiliary_section_mentions() {
+        // 回归（task-3 实况）：交付小节点名 pptx，回答末尾「## 配套文件」
+        // 小节再列大纲/文案/天气数据 → 只有 pptx 算交付物。
+        let produced = vec![
+            (1, "/ws/task-3/ppt_outline.md".to_string()),
+            (2, "/ws/task-3/ppt_copy.md".to_string()),
+            (3, "/ws/task-3/beijing_today_weather.md".to_string()),
+            (4, "/ws/task-3/beijing_weather.json".to_string()),
+            (5, "/ws/task-3/北京今日天气.pptx".to_string()),
+        ];
+        let answer = "\
+# 今日天气 PPT 交付总结
+
+**交付文件**：`/ws/task-3/北京今日天气.pptx`（7 页）
+
+## 配套文件
+
+- **PPT 成品**：`北京今日天气.pptx`
+- **大纲**：`ppt_outline.md`（含附表）
+- **文案**：`ppt_copy.md`
+- **天气数据**：`beijing_today_weather.md`（结构化）/ `beijing_weather.json`（原始）";
+        let got = pick_final_files(&produced, answer);
+        assert_eq!(got, vec!["/ws/task-3/北京今日天气.pptx".to_string()]);
+
+        // 无小节标题、仅在正文中性提及 → 保守展示（不误杀真交付物）。
+        let produced = vec![(1, "/ws/report.csv".to_string())];
+        let got = pick_final_files(&produced, "report.csv 已就绪，请查收。");
+        assert_eq!(got, vec!["/ws/report.csv".to_string()]);
+
+        // 同一文件既在交付小节又在配套小节出现 → 以交付语境为准，保留。
+        let produced = vec![(1, "/ws/deck.pptx".to_string())];
+        let answer = "**交付文件**：`deck.pptx`\n\n## 配套文件\n\n- 成品：`deck.pptx`";
+        let got = pick_final_files(&produced, answer);
+        assert_eq!(got, vec!["/ws/deck.pptx".to_string()]);
+    }
+
+    #[test]
     fn extract_written_path_finds_workspace_file() {
         let tmp = std::env::temp_dir().join(format!("oc-wp-test-{}", std::process::id()));
         let ws = tmp.join("ws");
@@ -853,6 +1276,60 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_written_path_rejects_outside_workspace() {
+        let tmp = std::env::temp_dir().join(format!("oc-wp-outside-{}", std::process::id()));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let outside = tmp.join("generate_report.py");
+        std::fs::write(&outside, b"x").unwrap();
+
+        // Path::join 遇绝对路径会丢弃 workspace 前缀，回归测试确保不再放行
+        assert_eq!(
+            extract_written_path(
+                &format!("Updated file {}", outside.display()),
+                ws.to_str().unwrap()
+            ),
+            None
+        );
+        // .. 穿越同样拒绝
+        assert_eq!(
+            extract_written_path("Updated file ../generate_report.py", ws.to_str().unwrap()),
+            None
+        );
+        // 工作区内文件仍正常识别
+        let inside = ws.join("report.docx");
+        std::fs::write(&inside, b"y").unwrap();
+        assert_eq!(
+            extract_written_path(
+                &format!("Updated file {}", inside.display()),
+                ws.to_str().unwrap()
+            )
+            .as_deref(),
+            Some(inside.to_str().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pick_final_files_avoids_helper_script_in_fallback() {
+        let produced = vec![
+            (1, "/ws/gen_report.py".to_string()),
+            (2, "/ws/report.docx".to_string()),
+        ];
+        // 回答未点名时：回退取非脚本产物，而非辅助脚本
+        assert_eq!(
+            pick_final_files(&produced, "已完成，请查看结果。"),
+            vec!["/ws/report.docx".to_string()]
+        );
+        // 用户就是要求写脚本时：全是脚本，仍可回退
+        let scripts = vec![(1, "/ws/tool.py".to_string())];
+        assert_eq!(
+            pick_final_files(&scripts, "脚本已写好。"),
+            vec!["/ws/tool.py".to_string()]
+        );
     }
 
     #[test]

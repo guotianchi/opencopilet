@@ -104,6 +104,15 @@ impl HarnessService {
             .unwrap_or_else(|_| Ok(None)) // 所有发送端已退出 = 服务 EOF
     }
 
+    /// 取走事件接收端（多路复用改造：分发线程接管事件流后，调用方不再
+    /// 经由本结构的 poll_event 收事件；此方法只可调用一次）。
+    pub fn take_event_rx(&mut self) -> Receiver<EventItem> {
+        std::mem::replace(
+            &mut self.event_rx,
+            std::sync::mpsc::channel().1, // 占位接收端：后续 poll 永远超时
+        )
+    }
+
     /// 带超时读取一个事件：`Event(..)` 收到结果，`Timeout` 窗口内无事件。
     ///
     /// GUI 会话线程用它实现「等待事件 + 周期性检查取消标志」。
@@ -181,6 +190,11 @@ impl HarnessService {
     /// 等待子进程退出（返回是否正常退出）。
     pub fn wait(&mut self) -> bool {
         matches!(self.child.wait(), Ok(status) if status.success())
+    }
+
+    /// 子进程是否仍在运行（非阻塞；已退出时顺带回收 zombie）。
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 }
 

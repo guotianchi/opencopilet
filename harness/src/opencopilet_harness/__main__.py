@@ -14,6 +14,7 @@ import sys
 import threading
 
 from .cancellation import TurnCancelled, check_cancelled, clear, event_for, request_cancel
+from .events import emit_line
 from .confirm import ConfirmBridge
 from .langsmith_config import apply_from_config
 from . import skills as skill_market
@@ -37,6 +38,14 @@ def _handle_manage(req, storage) -> str:
         return result_ok(req.id, storage.list_tasks())
     if req.action == "task.delete":
         ok = storage.delete_task(int(payload.get("id", 0)))
+        # 并行改造：任务删除时同步回收其浏览器会话（独立 Chromium 实例），
+        # 防止被删任务的浏览器进程残留（后台线程停止，不阻塞管理动作）。
+        try:
+            from . import browser_tools
+
+            browser_tools.close_session(str(payload.get("id", 0)))
+        except Exception:  # noqa: BLE001 - 回收失败不影响任务删除
+            pass
         return result_ok(req.id, {"deleted": ok})
     if req.action == "task.set_model":
         ok = storage.set_model(int(payload.get("id", 0)), payload.get("model_name"))
@@ -164,12 +173,12 @@ async def _serve_asyncio() -> int:
             )
             from .protocol import event_done
 
-            print(event_done(req.id, str(answer)), flush=True)
+            emit_line(event_done(req.id, str(answer)))
         except TurnCancelled:
             # 用户主动停止：静默退出（GUI 已发「已停止」终态消息并恢复按钮）。
             pass
         except Exception as e:  # noqa: BLE001
-            print(event_error(req.id, f"执行失败：{e}"), flush=True)
+            emit_line(event_error(req.id, f"执行失败：{e}"))
         finally:
             active_bridges.pop(req.id, None)
             clear(req.id)
@@ -181,7 +190,7 @@ async def _serve_asyncio() -> int:
         try:
             obj = json.loads(line.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            print(event_error("req-0", f"请求解析失败：{e}"), flush=True)
+            emit_line(event_error("req-0", f"请求解析失败：{e}"))
             continue
 
         # 确认回传：投给对应请求的桥
@@ -201,15 +210,21 @@ async def _serve_asyncio() -> int:
         try:
             req = decode_line(line.decode("utf-8"))
         except Exception as e:  # noqa: BLE001
-            print(event_error("req-0", f"请求解析失败：{e}"), flush=True)
+            emit_line(event_error("req-0", f"请求解析失败：{e}"))
             continue
 
         if req.action != "chat":
-            if req.action.startswith("skill."):
-                raw = await loop.run_in_executor(None, _handle_manage, req, storage)
-            else:
-                raw = _handle_manage(req, storage)
-            print(raw, flush=True)
+            # 关键：管理动作异常（如外部清空/损坏 sessions.db 导致的 sqlite3
+            # 错误）必须就地回 error 事件，绝不能让未捕获异常穿透 asyncio
+            # 循环打死常驻服务——否则一次坏请求就导致整个 GUI 永久失联。
+            try:
+                if req.action.startswith("skill."):
+                    raw = await loop.run_in_executor(None, _handle_manage, req, storage)
+                else:
+                    raw = _handle_manage(req, storage)
+            except Exception as e:  # noqa: BLE001
+                raw = event_error(req.id, f"管理动作 {req.action} 失败：{e}")
+            emit_line(raw)
             continue
         event_for(req.id)  # 预建取消标志：cancel 先于/并发于执行开始也生效
         # 每次收 chat 请求前重新读盘注入：GUI 改配置后下一次请求即生效（热生效）。

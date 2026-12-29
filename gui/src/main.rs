@@ -228,10 +228,54 @@ impl MainWindow {
         });
     }
 
-    /// 把 CLI 输入框当前值写回 cli_draft。
+    /// 把 CLI 输入框当前值写回活动任务的 cli_draft。
     fn sync_cli_draft(&mut self, cx: &mut Context<Self>) {
         let value = self.cli_input.read(cx).value().to_string();
-        self.state.update(cx, |s, _cx| s.cli_draft = value);
+        self.state.update(cx, |s, _cx| {
+            if let Some(task) = s
+                .tasks
+                .iter_mut()
+                .find(|t| Some(t.id) == s.active_task)
+            {
+                task.cli_draft = value;
+            }
+        });
+    }
+
+    /// 切换活动任务：先把输入框当前值存回旧任务草稿，再切换并把新任务
+    /// 草稿装回输入框。输入框实体是窗口级单例，不这样做会让上一个任务
+    /// 的未发送文字出现在所有任务里（随后任何 Change 还会把它写进新任务）。
+    fn switch_task(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.state.read(cx).active_task;
+        if previous == Some(id) {
+            return;
+        }
+        self.sync_agent_draft(cx);
+        self.sync_cli_draft(cx);
+        self.state.update(cx, |s, _cx| s.select_task(id));
+        self.load_active_drafts(window, cx);
+        cx.notify();
+    }
+
+    /// 把活动任务的草稿装回两个输入框（切换/新建后调用）。
+    fn load_active_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (agent_draft, cli_draft) = {
+            let state = self.state.read(cx);
+            let task = state
+                .tasks
+                .iter()
+                .find(|t| Some(t.id) == state.active_task);
+            (
+                task.map(|t| t.draft.clone()).unwrap_or_default(),
+                task.map(|t| t.cli_draft.clone()).unwrap_or_default(),
+            )
+        };
+        self.agent_input.update(cx, |input, cx| {
+            input.set_value(InputContent::new(agent_draft), window, cx);
+        });
+        self.cli_input.update(cx, |input, cx| {
+            input.set_value(InputContent::new(cli_draft), window, cx);
+        });
     }
 
     /// 进入标题编辑态：记录任务 id 并把原标题填入编辑框。
@@ -451,9 +495,13 @@ impl Render for MainWindow {
                                             .text_color(rgb(0xffffff))
                                             .child("+ 新建任务")
                                             .on_click(cx.listener(
-                                                |this, _ev, _window, cx| {
+                                                |this, _ev, window, cx| {
+                                                    // 先把当前输入存回旧任务，再新建（new_task 会切 active_task）。
+                                                    this.sync_agent_draft(cx);
+                                                    this.sync_cli_draft(cx);
                                                     this.state
                                                         .update(cx, |s, _cx| s.new_task());
+                                                    this.load_active_drafts(window, cx);
                                                     cx.notify();
                                                 },
                                             )),
@@ -549,14 +597,13 @@ impl Render for MainWindow {
                 })
             })
             // 点其他行时顺带关闭已开的菜单
-            .on_click(cx.listener(move |this, ev, _window, cx| {
+            .on_click(cx.listener(move |this, ev, window, cx| {
                 // 双击改名时不要把双击当成「选中并关菜单」以外的噪音：
                 // 选中无害，保持原逻辑；仅编辑态下的点击跳过（避免误关编辑）。
                 if this.renaming_task == Some(id) {
                     return;
                 }
-                this.state
-                    .update(cx, |s, _cx| s.select_task(id));
+                this.switch_task(id, window, cx);
                 if this.task_menu_open.is_some() {
                     this.task_menu_open = None;
                 }
@@ -567,6 +614,27 @@ impl Render for MainWindow {
                 cx.notify();
             }))
             .child(title_area)
+            // 排队等待并行名额：标题右侧旋转图标；任务真正启动（首个
+            // 非 queued 事件）后 queued 清除，图标随之消失。
+            .when(t.queued, |row| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("task-queued-{id}")))
+                        .flex_shrink_0()
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgb(0x7aa2f7))
+                        .with_animation(
+                            SharedString::from(format!("task-queued-anim-{id}")),
+                            Animation::new(std::time::Duration::from_millis(1000)).repeat(),
+                            |el, progress| {
+                                let idx = (progress * SPINNER_FRAMES.len() as f32) as usize
+                                    % SPINNER_FRAMES.len();
+                                el.child(SPINNER_FRAMES[idx])
+                            },
+                        ),
+                )
+            })
             .child(
                 div()
                     .id(SharedString::from(format!("task-menu-{id}")))
@@ -618,10 +686,17 @@ impl Render for MainWindow {
                             })
                             .child("🗑 删除")
                             .on_click(cx.listener(
-                                move |this, _ev, _window, cx| {
-                                    this.state.update(cx, |s, _cx| {
-                                        s.delete_task(id)
-                                    });
+                                move |this, _ev, window, cx| {
+                                    // 删除的可能不是当前任务；若是，delete_task 会切到
+                                    // 相邻任务，输入框需跟随装回新活动任务的草稿。
+                                    let was_active = this.state.read(cx).active_task == Some(id);
+                                    if was_active {
+                                        // 被删任务的草稿随任务一起丢弃，不存回。
+                                        this.state.update(cx, |s, _cx| s.delete_task(id));
+                                        this.load_active_drafts(window, cx);
+                                    } else {
+                                        this.state.update(cx, |s, _cx| s.delete_task(id));
+                                    }
                                     this.task_menu_open = None;
                                     cx.notify();
                                 },
@@ -684,9 +759,12 @@ impl Render for MainWindow {
                                                 .text_color(rgb(0xffffff))
                                                 .child("重试")
                                                 .on_click(cx.listener(
-                                                    |this, _ev, _window, cx| {
+                                                    |this, _ev, window, cx| {
+                                                        this.sync_agent_draft(cx);
+                                                        this.sync_cli_draft(cx);
                                                         this.state
                                                             .update(cx, |s, _cx| s.retry_service());
+                                                        this.load_active_drafts(window, cx);
                                                         cx.notify();
                                                     },
                                                 )),

@@ -409,6 +409,19 @@ def run_orchestration(req: ChatRequest, bridge: Any, checkpointer: Any) -> str:
     无人跨请求读取，挂上只会堆无用 checkpoint 并复用 thread 污染历史）；
     对话历史由内层 deepagent 挂 checkpointer 写入 messages 通道。
     """
+    # 浏览器会话键 = 任务身份（task_id，单次模式回落 req.id）：本线程内
+    # 所有 browser_* 工具路由到该任务的独立 Chromium 会话，并行任务互不
+    # 干扰；回合结束 finally 清除，防线程池复用串线。
+    from . import browser_tools
+
+    browser_tools.set_session_key(str(req.task_id if req.task_id is not None else req.id))
+    try:
+        return _run_orchestration_inner(req, bridge, checkpointer)
+    finally:
+        browser_tools.clear_session_key()
+
+
+def _run_orchestration_inner(req: ChatRequest, bridge: Any, checkpointer: Any) -> str:
     # 持久会话才有对话存储需求；thread_id 由 build_agent 内部按 req.task_id 设定。
     conversation_checkpointer = checkpointer if req.task_id is not None else None
 

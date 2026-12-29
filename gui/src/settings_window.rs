@@ -323,8 +323,8 @@ impl SettingsWindow {
 
     /// 刷新已安装技能列表（调 harness skill.list；失败回落到本地扫描）。
     pub fn refresh_skill_entries(&mut self) {
-        match crate::agent_session::with_service(|svc| {
-            opencopilet_agent::harness::storage_client::skill_list(svc)
+        match crate::agent_session::with_dispatch(|t| {
+            opencopilet_agent::harness::storage_client::skill_list(t)
         }) {
             Ok(list) => self.skill_entries = list,
             Err(e) => {
@@ -1478,8 +1478,8 @@ impl SettingsWindow {
                                 // 卸载前先清掉旧提示，避免残留与新结果混在一起。
                                 this.skill_status = None;
                                 this.skill_status_stale = false;
-                                let res = crate::agent_session::with_service(|svc| {
-                                    opencopilet_agent::harness::storage_client::skill_uninstall(svc, &name)
+                                let res = crate::agent_session::with_dispatch(|t| {
+                                    opencopilet_agent::harness::storage_client::skill_uninstall(t, &name)
                                 });
                                 this.skill_status = Some(match res {
                                     Ok(()) => format!("已卸载 {name}"),
@@ -1642,8 +1642,8 @@ impl SkillMarketWindow {
         let (tx, rx) = std::sync::mpsc::channel();
         self.search_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = crate::agent_session::with_service(|svc| {
-                opencopilet_agent::harness::storage_client::skill_search(svc, &q)
+            let res = crate::agent_session::with_dispatch(|t| {
+                opencopilet_agent::harness::storage_client::skill_search(t, &q)
             })
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
@@ -1660,8 +1660,8 @@ impl SkillMarketWindow {
         self.install_rx = Some(rx);
         let install_name = name.clone();
         std::thread::spawn(move || {
-            let res = crate::agent_session::with_service(|svc| {
-                opencopilet_agent::harness::storage_client::skill_install(svc, &repo, &install_name)
+            let res = crate::agent_session::with_dispatch(|t| {
+                opencopilet_agent::harness::storage_client::skill_install(t, &repo, &install_name)
             })
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send((install_name, res));

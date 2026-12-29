@@ -9,13 +9,30 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from typing import Any
+
+# 多任务并行：多个 chat 在同一进程的执行线程里跑，都往 stdout 写 JSON
+# 事件行。「write 行 + flush」不是原子的——不加锁时两个线程的行会交错
+# （一行 JSON 里混进另一任务的内容），Rust serde_json 直接解析失败。
+# 全部事件输出经此锁串行化；锁粒度是单行事件，不会阻塞到整轮结束。
+_emit_lock = threading.Lock()
+
+
+def emit_line(line: str) -> None:
+    """输出一行已经序列化好的协议 JSON（管理动作 result/error、parse error）。
+
+    与 emit 共用同一把锁：管理动作在 asyncio 循环线程输出，chat 的 done /
+    error 在线程池线程输出，两类行并发写出也必须按行原子。
+    """
+    with _emit_lock:
+        sys.stdout.write(line if line.endswith("\n") else line + "\n")
+        sys.stdout.flush()
 
 
 def emit(payload: dict[str, Any]) -> None:
-    """输出一行事件并立即刷新（Rust 侧按行读取）。"""
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    """输出一行事件并立即刷新（Rust 侧按行读取；多线程下按行原子）。"""
+    emit_line(json.dumps(payload, ensure_ascii=False))
 
 
 def event_token(req_id: str, text: str) -> None:

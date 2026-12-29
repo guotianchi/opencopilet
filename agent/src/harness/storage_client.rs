@@ -1,4 +1,9 @@
-//! 任务 CRUD IPC 客户端（GUI 用）：经 [`HarnessService`] 调 task.* 管理动作。
+//! 任务 CRUD IPC 客户端：经 Harness 常驻服务调 task.* / skill.* 管理动作。
+//!
+//! 多任务并行改造后所有函数不再借 `&mut HarnessService`：发送走共享连接的
+//! 发送锁（瞬间持有），result 事件由中央分发线程按 req.id 路由回来——管理
+//! 动作与长轮次 chat 并发互不阻塞。`svc` 形参保留为 `()` 占位以便调用方
+//! 渐进迁移；GUI 侧统一经 `crate::agent_session` 的分发入口调用。
 
 use std::time::Duration;
 
@@ -6,11 +11,32 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::protocol::ChatRequest;
+use super::protocol::{ChatRequest, HarnessEvent};
 use super::service::HarnessService;
 
 /// 管理动作默认超时。
-const MANAGE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MANAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 管理动作传输抽象：GUI 用中央分发器（manage_call），CLI/测试用直连服务。
+///
+/// 返回该动作的 result/error 事件。做成 trait 是为了让 storage_client 的
+/// 函数在两种宿主下复用同一套解析逻辑。
+pub trait ManageTransport {
+    fn manage_call(&mut self, action: &str, payload: Option<Value>) -> Result<HarnessEvent>;
+}
+
+/// 直连服务实现（CLI 每请求子进程、单线程场景）：发送后自己收 result，
+/// 跳过其它请求的事件——原 HarnessService::manage 的行为。
+impl ManageTransport for HarnessService {
+    fn manage_call(&mut self, action: &str, payload: Option<Value>) -> Result<HarnessEvent> {
+        let req = ChatRequest::manage(
+            format!("m-{}", now_millis()),
+            action,
+            payload,
+        );
+        self.manage(req, MANAGE_TIMEOUT)
+    }
+}
 
 /// 一条任务元数据（sessions.db tasks 表）。
 #[derive(Debug, Clone, Deserialize)]
@@ -45,90 +71,69 @@ fn data_of(ev: &super::protocol::HarnessEvent) -> Result<Value> {
 }
 
 /// 创建任务。
-pub fn task_create(svc: &mut HarnessService, title: &str, model_name: Option<&str>) -> Result<TaskInfo> {
-    let req = ChatRequest::manage(
-        format!("tc-{}", now_millis()),
+pub fn task_create(t: &mut impl ManageTransport, title: &str, model_name: Option<&str>) -> Result<TaskInfo> {
+    let ev = t.manage_call(
         "task.create",
         Some(serde_json::json!({ "title": title, "model_name": model_name })),
-    );
-    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+    )?;
     serde_json::from_value(data_of(&ev)?).context("解析 task.create 结果失败")
 }
 
 /// 列出全部任务。
-pub fn task_list(svc: &mut HarnessService) -> Result<Vec<TaskInfo>> {
-    let req = ChatRequest::manage(format!("tl-{}", now_millis()), "task.list", None);
-    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+pub fn task_list(t: &mut impl ManageTransport) -> Result<Vec<TaskInfo>> {
+    let ev = t.manage_call("task.list", None)?;
     serde_json::from_value(data_of(&ev)?).context("解析 task.list 结果失败")
 }
 
 /// 删除任务（含其会话状态）。
-pub fn task_delete(svc: &mut HarnessService, id: u64) -> Result<bool> {
-    let req = ChatRequest::manage(
-        format!("td-{}", now_millis()),
-        "task.delete",
-        Some(serde_json::json!({ "id": id })),
-    );
-    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+pub fn task_delete(t: &mut impl ManageTransport, id: u64) -> Result<bool> {
+    let ev = t.manage_call("task.delete", Some(serde_json::json!({ "id": id })))?;
     let data = data_of(&ev)?;
     Ok(data.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false))
 }
 
 /// 设置任务绑定模型名。
-pub fn task_set_model(svc: &mut HarnessService, id: u64, model_name: Option<&str>) -> Result<bool> {
-    let req = ChatRequest::manage(
-        format!("tsm-{}", now_millis()),
+pub fn task_set_model(t: &mut impl ManageTransport, id: u64, model_name: Option<&str>) -> Result<bool> {
+    let ev = t.manage_call(
         "task.set_model",
         Some(serde_json::json!({ "id": id, "model_name": model_name })),
-    );
-    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+    )?;
     let data = data_of(&ev)?;
     Ok(data.get("updated").and_then(|v| v.as_bool()).unwrap_or(false))
 }
 
 /// 设置任务执行模式（fast | auto | extreme）。
-pub fn task_set_mode(svc: &mut HarnessService, id: u64, execution_mode: &str) -> Result<bool> {
-    let req = ChatRequest::manage(
-        format!("tsmode-{}", now_millis()),
+pub fn task_set_mode(t: &mut impl ManageTransport, id: u64, execution_mode: &str) -> Result<bool> {
+    let ev = t.manage_call(
         "task.set_mode",
         Some(serde_json::json!({ "id": id, "execution_mode": execution_mode })),
-    );
-    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+    )?;
     let data = data_of(&ev)?;
     Ok(data.get("updated").and_then(|v| v.as_bool()).unwrap_or(false))
 }
 
 /// 重命名任务标题。
-pub fn task_rename(svc: &mut HarnessService, id: u64, title: &str) -> Result<bool> {
-    let req = ChatRequest::manage(
-        format!("tr-{}", now_millis()),
+pub fn task_rename(t: &mut impl ManageTransport, id: u64, title: &str) -> Result<bool> {
+    let ev = t.manage_call(
         "task.rename",
         Some(serde_json::json!({ "id": id, "title": title })),
-    );
-    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+    )?;
     let data = data_of(&ev)?;
     Ok(data.get("updated").and_then(|v| v.as_bool()).unwrap_or(false))
 }
 
 /// 读取任务消息（checkpointer 回放）。
-pub fn task_messages(svc: &mut HarnessService, id: u64) -> Result<Vec<TaskMessage>> {
-    let req = ChatRequest::manage(
-        format!("tm-{}", now_millis()),
-        "task.messages",
-        Some(serde_json::json!({ "id": id })),
-    );
-    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+pub fn task_messages(t: &mut impl ManageTransport, id: u64) -> Result<Vec<TaskMessage>> {
+    let ev = t.manage_call("task.messages", Some(serde_json::json!({ "id": id })))?;
     serde_json::from_value(data_of(&ev)?).context("解析 task.messages 结果失败")
 }
 
 /// 覆写任务线程里最后一条 assistant 回答（回写文件标记行，重启后可重建卡片）。
-pub fn task_update_answer(svc: &mut HarnessService, id: u64, answer: &str) -> Result<bool> {
-    let req = ChatRequest::manage(
-        format!("tua-{}", now_millis()),
+pub fn task_update_answer(t: &mut impl ManageTransport, id: u64, answer: &str) -> Result<bool> {
+    let ev = t.manage_call(
         "task.update_answer",
         Some(serde_json::json!({ "id": id, "answer": answer })),
-    );
-    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+    )?;
     let data = data_of(&ev)?;
     Ok(data.get("updated").and_then(|v| v.as_bool()).unwrap_or(false))
 }
@@ -169,43 +174,30 @@ pub struct SkillSearchResult {
 }
 
 /// 列出已安装技能。
-pub fn skill_list(svc: &mut HarnessService) -> Result<Vec<SkillEntry>> {
-    let req = ChatRequest::manage(format!("skl-{}", now_millis()), "skill.list", None);
-    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+pub fn skill_list(t: &mut impl ManageTransport) -> Result<Vec<SkillEntry>> {
+    let ev = t.manage_call("skill.list", None)?;
     serde_json::from_value(data_of(&ev)?).context("解析 skill.list 结果失败")
 }
 
 /// 搜索技能市场。
-pub fn skill_search(svc: &mut HarnessService, query: &str) -> Result<SkillSearchResult> {
-    let req = ChatRequest::manage(
-        format!("sks-{}", now_millis()),
-        "skill.search",
-        Some(serde_json::json!({ "query": query })),
-    );
-    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+pub fn skill_search(t: &mut impl ManageTransport, query: &str) -> Result<SkillSearchResult> {
+    let ev = t.manage_call("skill.search", Some(serde_json::json!({ "query": query })))?;
     serde_json::from_value(data_of(&ev)?).context("解析 skill.search 结果失败")
 }
 
 /// 安装技能（repo=owner/repo，skill=技能目录名）。
-pub fn skill_install(svc: &mut HarnessService, repo: &str, skill: &str) -> Result<()> {
-    let req = ChatRequest::manage(
-        format!("ski-{}", now_millis()),
+pub fn skill_install(t: &mut impl ManageTransport, repo: &str, skill: &str) -> Result<()> {
+    let ev = t.manage_call(
         "skill.install",
         Some(serde_json::json!({ "repo": repo, "skill": skill })),
-    );
-    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+    )?;
     data_of(&ev)?;
     Ok(())
 }
 
 /// 卸载技能。
-pub fn skill_uninstall(svc: &mut HarnessService, name: &str) -> Result<()> {
-    let req = ChatRequest::manage(
-        format!("sku-{}", now_millis()),
-        "skill.uninstall",
-        Some(serde_json::json!({ "name": name })),
-    );
-    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+pub fn skill_uninstall(t: &mut impl ManageTransport, name: &str) -> Result<()> {
+    let ev = t.manage_call("skill.uninstall", Some(serde_json::json!({ "name": name })))?;
     data_of(&ev)?;
     Ok(())
 }
