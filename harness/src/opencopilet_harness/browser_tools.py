@@ -42,14 +42,22 @@ _daemon_env: dict[str, str] | None = None
 
 
 def _get_daemon_env() -> dict[str, str]:
-    """启动（或复用）独立 Chromium 实例，返回 helpers 需要的 BU_NAME 环境值。"""
+    """启动（或复用）独立 Chromium 实例，返回 helpers 需要的 BU_NAME 环境值。
+
+    启动过程同样重定向 stdout：Browser.start() / daemon 引导也可能往 stdout
+    打印（如 new_tab 之外的进度行），必须与事件协议通道隔离。
+    """
     global _browser, _daemon_env
     if _browser is not None:
         return _daemon_env or {}
+    import contextlib
+    import sys
+
     from browser_use.browser import Browser
 
     b = Browser(kind="chromium", headless=False)
-    env = asyncio.run(b.start())
+    with contextlib.redirect_stdout(sys.stderr):
+        env = asyncio.run(b.start())
     _browser = b
     _daemon_env = dict(env)
     return _daemon_env
@@ -61,18 +69,33 @@ def _with_helpers(fn):
     helpers 在 import 时读 BU_NAME 决定连哪个 daemon，所以要么提前设环境变量
     再 reload，要么直接改模块属性。这里用改属性（NAME/OWNER 由 env 推导），
     避免反复 reload 的开销与线程不安全。
+
+    执行期间 stdout 重定向到 stderr：helpers（new_tab 等）会 print 调试行，
+    而本进程 stdout 是 Rust 事件协议通道，只允许 JSON 事件行——混入普通文本
+    会让 Rust serde_json 报「expected ident」并污染事件流。
     """
     global _daemon_env
-    from browser_harness import helpers as h
+    import contextlib
+    import sys
 
-    env = _get_daemon_env()
-    bu_name = env.get("BU_NAME")
-    if bu_name:
-        h.NAME = bu_name
-        # _ipc.connect(NAME) 按 BU_NAME 找 socket，OWNER 已由 env 推导好。
-        h.ipc.NAME = bu_name
-        h.ipc.OWNER = env.get("BH_OWNER", h.ipc.owner())
-    return fn(h)
+    # 测试注入优先：sys.modules 里预置的 fake helpers 直接用（鸭子类型，
+    # 有 BU_FAKE 标记即视为 fake，跳过 daemon 连接属性设置）。
+    import browser_harness.helpers as _real
+
+    h = sys.modules.get("browser_harness.helpers")
+    if h is None or h is _real or not getattr(h, "BU_FAKE", False):
+        h = _real
+    if not getattr(h, "BU_FAKE", False):
+        # 真实 helpers：按 BU_NAME 改连接属性（_ipc.connect(NAME) 找 socket）。
+        env = _get_daemon_env()
+        bu_name = (env or {}).get("BU_NAME")
+        if bu_name:
+            h.NAME = bu_name
+            h.ipc.NAME = bu_name
+            h.ipc.OWNER = env.get("BH_OWNER", h.ipc.owner())
+    stderr = sys.stderr
+    with contextlib.redirect_stdout(stderr):
+        return fn(h)
 
 
 def _close_browser() -> None:

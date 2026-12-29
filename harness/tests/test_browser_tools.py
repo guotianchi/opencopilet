@@ -113,3 +113,28 @@ def test_daemon_failure_returns_error_text(monkeypatch) -> None:
     monkeypatch.setattr(bt, "_get_daemon_env", boom_env)
     result = bt.browser_navigate.invoke({"url": "https://example.com"})
     assert result.startswith("browser_navigate 失败：RuntimeError")
+
+
+def test_helpers_stdout_redirected_to_stderr(monkeypatch, capsys) -> None:
+    """helpers 的 print（如 new_tab 调试行）必须进 stderr，不污染事件协议通道。
+
+    本进程 stdout 是 Rust 侧 serde_json 事件行通道：混入「new_tab: ...」这类
+    普通文本会让 Rust 报 expected ident 并中断事件流（实测 bug）。
+    """
+    monkeypatch.setattr(bt, "_get_daemon_env", lambda: {"BU_NAME": "bu-test"})
+    # FakeH 模拟 helpers 模块对象：带 print 行为的 new_tab，避免真连 daemon socket。
+    # BU_FAKE 标记让 _with_helpers 跳过真实 daemon 连接属性设置。
+    import types
+
+    fake_helpers = types.SimpleNamespace(
+        BU_FAKE=True,
+        new_tab=lambda url: print(f"new_tab: F3DB {url}"),
+        ipc=types.SimpleNamespace(),
+    )
+    import sys
+
+    monkeypatch.setitem(sys.modules, "browser_harness.helpers", fake_helpers)
+    bt._with_helpers(lambda h: h.new_tab("https://example.com"))
+    captured = capsys.readouterr()
+    assert captured.out == "", f"stdout 被污染：{captured.out!r}"
+    assert "new_tab: F3DB" in captured.err
