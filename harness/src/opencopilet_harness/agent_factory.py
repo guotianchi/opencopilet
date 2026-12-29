@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 from typing import Any
 
 # LocalShellBackend 在模块级导入（docling 后端的类定义需要它作基类）。
 # deepagents 依赖在 harness venv 中必装，此处导入成本可控。
 from deepagents.backends.local_shell import LocalShellBackend
+from langchain.agents.middleware.types import AgentMiddleware
 
 from .confirm import ConfirmBridge, DangerousToolConfirmMiddleware
 from .cancellation import check_cancelled
@@ -78,7 +80,9 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
 
     warnings: list[str] = []
     os.makedirs(req.workspace_root, exist_ok=True)
-    os.chdir(req.workspace_root)
+    # 不再 os.chdir：进程 cwd 是全局状态，多任务并行时会互相踩。
+    # deepagents 后端（FilesystemBackend/LocalShellBackend）按 root_dir
+    # 自解析文件路径与 shell 工作目录（cwd=str(self.cwd)），不依赖进程 cwd。
 
     llm = ChatOpenAI(
         model=req.model.name,
@@ -87,7 +91,11 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
         streaming=True,
         # 子任务要产出完整清单/长文档；不设上限时兼容端点的默认输出额度
         # 会在中途切断（表现为"仅包含 1 个景点/1 项美食"式截断）。
-        max_tokens=8192,
+        # 16384：生成 PPT/长文档的脚本（如 pptxgenjs 生成脚本）单次可达
+        # 17K+ 字符，8192 会在 write_file 参数中途截断——流被切断后不完整
+        # 的 tool_call 无法解析，端点把它降级成纯文本 content，图把这截
+        # 残文当最终回答直接结束（表现为"任务结束但没生成文件"）。
+        max_tokens=16384,
         # 单次 LLM 请求超时：防慢端点/挂死的请求阻塞整轮（取消检查只在
         # 事件边界生效，请求必须自己能超时返回）。
         timeout=max(30, int(req.stop.timeout_sec)),
@@ -107,6 +115,8 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
     middleware: list[Any] = [
         # todos 规划：deepagents 0.7 默认栈不含 write_todos，显式挂载
         TodoListMiddleware(),
+        # 写入位置硬约束：先于 HITL 确认拦截工作区外写文件，避免弹窗后又落盘到桌面
+        WorkspaceWriteGuardMiddleware(req.workspace_root),
     ]
     if bridge is not None and req.dangerous_tools:
         middleware.append(
@@ -146,6 +156,15 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
             "纯静态公开信息优先 internet_search 或 read_file，不要开浏览器。"
             "不要主动登录用户账号或提交含个人信息的表单——这些操作会触发用户确认弹窗，"
             "等待用户允许后再继续。"
+            f"【文件输出硬性约束】当前任务工作区是 {req.workspace_root}。"
+            "本轮生成的一切文件——最终交付物（docx/pptx/xlsx/pdf/图片/报告等）、"
+            "生成脚本、中间数据、临时文件——都必须写入该工作区内部，"
+            "严禁写到桌面（Desktop）、下载目录（Downloads）、用户主目录根目录或项目源码目录；"
+            "即使 skill 或历史记忆提到桌面/其它目录，也一律以本工作区为准。"
+            "用 execute 运行脚本或重定向输出时，输出路径同样必须拼到该工作区内，"
+            "不要使用 ~/Desktop、~/Downloads 或裸文件名写到当前目录之外。"
+            "最终回答必须给出交付文件在工作区内的绝对路径（不要只写文件名），"
+            "确保界面文件卡片能指向真实生成的产物。"
         ),
         middleware=middleware,
         checkpointer=checkpointer,
@@ -181,6 +200,63 @@ class DoclingShellBackend(LocalShellBackend):
                     next_offset=len(lines),
                 )
         return super().read(file_path, offset=offset, limit=limit)
+
+
+class WorkspaceWriteGuardMiddleware(AgentMiddleware):
+    """禁止 write_file / edit_file 写到任务工作区外。
+
+    模型即使忽略 system prompt（或被 skill/长期记忆误导写到桌面），
+    这里也会拦截并回一条可自纠的 ToolMessage，避免污染用户目录、
+    同时保证文件卡片能指向工作区内的真实产物。
+    """
+
+    WRITE_TOOLS = frozenset({"write_file", "edit_file"})
+
+    @property
+    def name(self) -> str:
+        return "workspace_write_guard"
+
+    def __init__(self, workspace_root: str) -> None:
+        self._root = os.path.realpath(workspace_root)
+
+    def _violation(self, args: dict[str, Any]) -> str | None:
+        path = args.get("file_path") or args.get("path")
+        if not isinstance(path, str) or not path.strip():
+            return None
+        expanded = os.path.expanduser(path.strip())
+        candidate = (
+            expanded
+            if os.path.isabs(expanded)
+            else os.path.join(self._root, expanded)
+        )
+        real = os.path.realpath(candidate)
+        try:
+            inside = os.path.commonpath([self._root, real]) == self._root
+        except ValueError:  # 不同盘符等
+            inside = False
+        if inside:
+            return None
+        return f"禁止写到任务工作区外：{path}。请写入 {self._root} 内的路径。"
+
+    def wrap_tool_call(self, request: Any, handler: Any) -> Any:
+        call = request.tool_call
+        name = call.get("name") or ""
+        if name not in self.WRITE_TOOLS:
+            return handler(request)
+        violation = self._violation(call.get("args") or {})
+        if violation is None:
+            return handler(request)
+        from langchain_core.messages import ToolMessage
+
+        return ToolMessage(
+            content=violation,
+            tool_call_id=call.get("id") or "",
+            name=name,
+            status="error",
+        )
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        return self.wrap_tool_call(request, handler)
 
 
 def _skill_dirs(workspace_root: str) -> list[str]:
@@ -336,7 +412,7 @@ def run_streaming(
     for warning in warnings:
         # MCP 等装配警告：无 token 流阶段可挂时，作为独立 token 前缀输出由 Rust 打过程行
         event_token(req.id, f"[提示] {warning}\n")
-    return final_answer
+    return _sanitize_final_answer(final_answer)
 
 
 def _extract_todos(update: dict[str, Any]) -> list[dict[str, str]] | None:
@@ -411,4 +487,30 @@ def _extract_final_answer(update: dict[str, Any], is_new: Any = None) -> str:
         content = getattr(m, "content", None)
         if isinstance(content, str) and content.strip():
             answer = content
+    return answer
+
+
+# 截断的 tool_call 降级成纯文本时残片里的调用标记（"<tool_call"+">"）。
+# 正常完成的回答不会带它——真实工具调用走 tool_calls 字段，不进 content。
+_TOOL_CALL_MARKER = base64.b64decode("PHRvb2xfY2FsbD4=").decode()
+
+def looks_like_truncated_tool_call(answer: str) -> bool:
+    """回答是否疑似「输出额度中断的工具调用」残文。
+
+    模型在 write_file 等长参数中途被端点按 max_tokens 截断时，不完整的
+    tool_call 无法解析，残文以纯文本 content 落地并可能被当成最终回答。
+    特征：正文里出现调用标记 <tool_call...>（正常回答与真实工具调用都
+    不会把它写进 content，误报可忽略）。
+    """
+    return _TOOL_CALL_MARKER in answer
+
+
+def _sanitize_final_answer(answer: str) -> str:
+    """把截断的工具调用残文转成对用户可见的说明，避免假装任务完成。"""
+    if answer and looks_like_truncated_tool_call(answer):
+        return (
+            "[提示] 本次输出在工具调用中途被截断（输出长度达到模型上限），"
+            "该步骤没有执行成功。请发送「继续」重试；若反复出现，可把任务"
+            "拆成多步（例如先生成脚本，再运行脚本）。\n\n" + answer
+        )
     return answer

@@ -7,10 +7,12 @@ page_info / js / click_at_xy / capture_screenshot 等）。
 设计要点：
 - 同步 @tool：与 internet_search 风格一致；内部用 asyncio.run 驱动异步
   Browser.start()/stop()，helpers 本身是同步的；
-- 跨轮保持：模块级单例，会话挂在常驻 harness 进程，GUI 退出才回收；
+- 按任务隔离：每个 task 一个独立 Chromium 会话（_sessions 注册表，键由
+  run_orchestration 经线程本地注入），并行任务的浏览器互不干扰——
+  一个任务 browser_close 不会关掉另一个任务的页面；
 - 懒启动：browser_open 才启动浏览器，其余工具未开时返回提示文本；
 - 元素编号：browser_snapshot 用无障碍树给可交互元素编号（backendDOMNodeId），
-  click/type/select/extract 按编号定位（存 _element_map，导航后失效重取）；
+  click/type/select/extract 按编号定位（存会话内 element_map，导航后失效重取）；
 - 失败降级：任何浏览器异常返回错误文本，不抛异常（不中断 agent 回合）。
 """
 
@@ -33,23 +35,76 @@ _INTERACTIVE_ROLES = frozenset(
 # snapshot 单次返回的元素上限：防超长页面把上下文撑爆。
 _MAX_ELEMENTS = 60
 
-# 截图保存目录。
+# 截图保存根目录（每个任务一个子目录，避免并行任务文件名互撞）。
 _SCREENSHOT_DIR = os.path.join(tempfile.gettempdir(), "opencopilet-browser")
 
+# 同一时刻只放行一个浏览器工具调用：helpers 的连接属性（NAME/OWNER）是
+# 模块级全局，调用期间被改写；跨任务并行驱动会互相串线。锁粒度是单次
+# 工具调用（秒级），两个任务各自回合的模型思考时间不受影响。
 _lock = threading.Lock()
-_browser: Any = None  # browser_use.browser.Browser，启动后常驻
-_daemon_env: dict[str, str] | None = None
+
+# ---------------- 任务会话注册表 ----------------
+
+
+class _BrowserSession:
+    """一个任务的浏览器会话：独立 Chromium + daemon 连接环境 + 元素映射。"""
+
+    def __init__(self) -> None:
+        self.browser: Any = None  # browser_use.browser.Browser，懒启动
+        self.daemon_env: dict[str, str] | None = None
+        self.element_map: dict[str, Any] = {}
+
+
+_sessions_lock = threading.Lock()
+# 键 = str(task_id)（单次模式用 req.id）；值 = 该任务的浏览器会话。
+# dict 保持插入序，用于超限时回收最早的会话。
+_sessions: dict[str, _BrowserSession] = {}
+
+# 并行会话上限：超限回收最早的未关闭会话（防长期运行堆积 Chromium 进程）。
+_MAX_SESSIONS = 8
+
+# 执行线程本地：当前回合的任务键（run_orchestration 入口 set，出口 clear）。
+_tls = threading.local()
+
+
+def set_session_key(key: str) -> None:
+    """标记当前执行线程的浏览器会话键（每个 chat 回合开始时调用）。"""
+    _tls.key = str(key)
+
+
+def clear_session_key() -> None:
+    """清除当前执行线程的会话键（回合结束 finally 调用，防线程复用串线）。"""
+    _tls.key = None
+
+
+def _current_key() -> str:
+    """当前会话键；未经 set 的调用（如测试直调工具）回落 default。"""
+    key = getattr(_tls, "key", None)
+    return key if key else "default"
+
+
+def _current_session() -> _BrowserSession:
+    """取（或建）当前任务的会话对象。"""
+    key = _current_key()
+    with _sessions_lock:
+        s = _sessions.get(key)
+        if s is None:
+            s = _BrowserSession()
+            _sessions[key] = s
+        return s
 
 
 def _get_daemon_env() -> dict[str, str]:
-    """启动（或复用）独立 Chromium 实例，返回 helpers 需要的 BU_NAME 环境值。
+    """启动（或复用）当前任务的独立 Chromium 实例，返回 helpers 连接环境。
 
-    启动过程同样重定向 stdout：Browser.start() / daemon 引导也可能往 stdout
-    打印（如 new_tab 之外的进度行），必须与事件协议通道隔离。
+    每个会话一个 Browser 实例：browser-use 1.0 为每个实例起独立命名的
+    daemon（bu{uuid}），并行实例互不干扰。启动过程重定向 stdout：Browser.
+    start() / daemon 引导也可能往 stdout 打印（如 new_tab 之外的进度行），
+    必须与事件协议通道隔离。
     """
-    global _browser, _daemon_env
-    if _browser is not None:
-        return _daemon_env or {}
+    s = _current_session()
+    if s.browser is not None:
+        return s.daemon_env or {}
     import contextlib
     import sys
 
@@ -58,9 +113,45 @@ def _get_daemon_env() -> dict[str, str]:
     b = Browser(kind="chromium", headless=False)
     with contextlib.redirect_stdout(sys.stderr):
         env = asyncio.run(b.start())
-    _browser = b
-    _daemon_env = dict(env)
-    return _daemon_env
+    s.browser = b
+    s.daemon_env = dict(env)
+    # 超限回收：关掉最早的会话（含其 Chromium 与 daemon），防进程堆积。
+    with _sessions_lock:
+        while len(_sessions) > _MAX_SESSIONS:
+            oldest_key = next(iter(_sessions))
+            if oldest_key == _current_key():
+                break
+            stale = _sessions.pop(oldest_key)
+            _stop_browser_detached(stale.browser)
+    return s.daemon_env or {}
+
+
+def _stop_browser_detached(b: Any) -> None:
+    """后台线程关闭浏览器实例（不阻塞调用方；失败静默）。"""
+    if b is None:
+        return
+
+    def _run() -> None:
+        try:
+            asyncio.run(b.stop())
+        except Exception:  # noqa: BLE001 - 回收失败不影响业务
+            pass
+
+    threading.Thread(target=_run, daemon=True, name="browser-session-stop").start()
+
+
+def close_session(key: str) -> bool:
+    """关闭指定任务的浏览器会话（task.delete 管理动作调用）。
+
+    立即从注册表摘除；Chromium/daemon 在后台线程停止（管理动作可能在
+    asyncio 循环线程上执行，不能就地 asyncio.run）。
+    """
+    with _sessions_lock:
+        s = _sessions.pop(str(key), None)
+    if s is None:
+        return False
+    _stop_browser_detached(s.browser)
+    return True
 
 
 def _with_helpers(fn):
@@ -68,13 +159,13 @@ def _with_helpers(fn):
 
     helpers 在 import 时读 BU_NAME 决定连哪个 daemon，所以要么提前设环境变量
     再 reload，要么直接改模块属性。这里用改属性（NAME/OWNER 由 env 推导），
-    避免反复 reload 的开销与线程不安全。
+    避免反复 reload 的开销与线程不安全。改属性期间持有 _lock：连接属性是
+    模块级全局，并发改写会串线到别的任务的 daemon。
 
     执行期间 stdout 重定向到 stderr：helpers（new_tab 等）会 print 调试行，
     而本进程 stdout 是 Rust 事件协议通道，只允许 JSON 事件行——混入普通文本
     会让 Rust serde_json 报「expected ident」并污染事件流。
     """
-    global _daemon_env
     import contextlib
     import sys
 
@@ -86,7 +177,7 @@ def _with_helpers(fn):
     if h is None or h is _real or not getattr(h, "BU_FAKE", False):
         h = _real
     if not getattr(h, "BU_FAKE", False):
-        # 真实 helpers：按 BU_NAME 改连接属性（_ipc.connect(NAME) 找 socket）。
+        # 真实 helpers：按当前会话的 BU_NAME 改连接属性（_ipc.connect(NAME) 找 socket）。
         env = _get_daemon_env()
         bu_name = (env or {}).get("BU_NAME")
         if bu_name:
@@ -99,11 +190,12 @@ def _with_helpers(fn):
 
 
 def _close_browser() -> None:
-    """关闭浏览器实例（会话显式关闭 / 进程退出时调用）。"""
-    global _browser, _daemon_env
-    b, _ = _browser, _daemon_env
-    _browser = None
-    _daemon_env = None
+    """关闭当前任务的浏览器会话（browser_close 工具调用；同步上下文）。"""
+    s = _current_session()
+    b = s.browser
+    s.browser = None
+    s.daemon_env = None
+    s.element_map = {}
     if b is not None:
         try:
             asyncio.run(b.stop())
@@ -164,14 +256,13 @@ def _element_center(h, node: Any) -> tuple[float, float] | None:
     return x, y
 
 
-# 快照缓存：browser_snapshot 刷新，click/type/select 消费。导航后失效。
-_element_map: dict[str, Any] = {}
+# 快照缓存：存放在各任务的会话对象里（_BrowserSession.element_map），
+# browser_snapshot 刷新，click/type/select 消费。导航后失效重取。
 
 
 def _refresh_snapshot(h) -> str:
-    global _element_map
     text, mapping = _snapshot_elements(h)
-    _element_map = mapping
+    _current_session().element_map = mapping
     info = _current_tab_info(h)
     head = f"页面：{info.get('title', '')}（{info.get('url', '')}）\n可交互元素："
     return head + "\n" + text
@@ -245,7 +336,7 @@ def browser_click(element_id: str) -> str:
     try:
         with _lock:
             def go(h):
-                node = _element_map.get(str(element_id))
+                node = _current_session().element_map.get(str(element_id))
                 if node is None:
                     return f"元素编号 {element_id} 不存在或页面已变化，请先 browser_snapshot 重新获取。"
                 backend_id = node.get("backendDOMNodeId")
@@ -277,8 +368,7 @@ def browser_type(element_id: str, text: str) -> str:
     try:
         with _lock:
             def go(h):
-                global _element_map
-                node = _element_map.get(str(element_id))
+                node = _current_session().element_map.get(str(element_id))
                 if node is None:
                     return f"元素编号 {element_id} 不存在或页面已变化，请先 browser_snapshot 重新获取。"
                 backend_id = node.get("backendDOMNodeId")
@@ -301,8 +391,7 @@ def browser_select_option(element_id: str, option: str) -> str:
     try:
         with _lock:
             def go(h):
-                global _element_map
-                node = _element_map.get(str(element_id))
+                node = _current_session().element_map.get(str(element_id))
                 if node is None:
                     return f"元素编号 {element_id} 不存在或页面已变化，请先 browser_snapshot 重新获取。"
                 backend_id = node.get("backendDOMNodeId")
@@ -368,8 +457,10 @@ def browser_screenshot() -> str:
     try:
         with _lock:
             def go(h):
-                os.makedirs(_SCREENSHOT_DIR, exist_ok=True)
-                path = os.path.join(_SCREENSHOT_DIR, f"shot-{len(os.listdir(_SCREENSHOT_DIR)) + 1}.png")
+                # 每任务独立截图子目录：并行任务文件名不互撞。
+                task_dir = os.path.join(_SCREENSHOT_DIR, _current_key())
+                os.makedirs(task_dir, exist_ok=True)
+                path = os.path.join(task_dir, f"shot-{len(os.listdir(task_dir)) + 1}.png")
                 result = h.capture_screenshot(path)
                 return f"截图已保存：{path}"
             return _with_helpers(go)
@@ -407,9 +498,10 @@ def browser_extract(goal: str) -> str:
 
 @tool
 def browser_close() -> str:
-    """关闭浏览器（本轮浏览器操作全部完成后再调用）。"""
+    """关闭浏览器（本轮浏览器操作全部完成后再调用）。只关当前任务的实例。"""
     with _lock:
-        if _browser is None:
+        s = _current_session()
+        if s.browser is None:
             return "浏览器未在运行。"
         _close_browser()
         return "浏览器已关闭。"

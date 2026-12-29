@@ -1,7 +1,7 @@
 //! 应用状态：任务列表、页签、消息流；任务持久化经 Harness 常驻服务（IPC）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -250,6 +250,8 @@ pub struct AppTask {
     pub messages: Vec<ChatMessage>,
     /// 输入框草稿。
     pub draft: String,
+    /// CLI 页签输入草稿（每任务独立，切换任务不串）。
+    pub cli_draft: String,
     /// 待发送的粘贴附件（已复制进工作区 inbox/；随消息发送后清空）。
     pub attachments: Vec<Attachment>,
     /// 任务绑定的模型名（None = 用配置第一个模型）。
@@ -258,6 +260,9 @@ pub struct AppTask {
     pub execution_mode: String,
     /// Agent 是否正在执行（提问置位，done/error 复位）。
     pub running: bool,
+    /// 排队等待并行名额（queued 事件置位，本轮首个其它事件清除）；
+    /// 与 running 同时为 true 时侧栏任务行显示旋转等待图标。
+    pub queued: bool,
     /// 当前轮次开始时刻（计算已持续秒数）。
     pub running_since: Option<std::time::Instant>,
     /// 本次轮次的活动流水（实时操作日志；done 后清空）。
@@ -322,12 +327,15 @@ pub struct AppState {
     /// Agent 回答回传（后台线程 → UI）：(task_id, role, text)。
     /// 多任务会话共用一个多生产者通道，UI 按 task_id 路由到对应任务。
     pub agent_answers: Option<Receiver<crate::agent_session::AnswerEvent>>,
+    /// 共享发送端：每个任务 spawn 会话时 clone 一份，绝不新建通道覆盖 rx，
+    /// 否则先启动任务的事件（含 confirm_request / done / error）会全部丢失。
+    pub answers_tx: Sender<crate::agent_session::AnswerEvent>,
+    /// 共享确认请求发送端（与 answers_tx 同理）。
+    pub confirms_tx: Sender<ConfirmRequest>,
     /// 后台 CLI 执行结果回传。
     pub cli_result_rx: Option<Receiver<(u64, String)>>,
     /// CLI 输出缓冲（每任务）。
     pub cli_outputs: std::collections::HashMap<u64, Vec<String>>,
-    /// CLI 输入草稿。
-    pub cli_draft: String,
     /// 常驻服务降级横幅：服务不可用时显示（含重试动作提示）。
     pub service_error: Option<String>,
 }
@@ -346,6 +354,10 @@ impl std::fmt::Debug for AppState {
 impl AppState {
     /// 空状态（测试用）：不打开数据库。
     pub fn new() -> Self {
+        // 全局一对多生产者通道：所有任务的会话线程共享发送端，UI 只持一个
+        // 接收端，按 (task_id, ...) 路由。绝不按任务新建通道并覆盖 rx。
+        let (answers_tx, answers_rx) = std::sync::mpsc::channel();
+        let (confirms_tx, confirms_rx) = std::sync::mpsc::channel();
         Self {
             tasks: Vec::new(),
             active_task: None,
@@ -354,11 +366,12 @@ impl AppState {
             cancel_flags: Default::default(),
             error_banner: Default::default(),
             pending_confirm: None,
-            pending_confirm_rx: None,
-            agent_answers: None,
+            pending_confirm_rx: Some(confirms_rx),
+            agent_answers: Some(answers_rx),
+            answers_tx,
+            confirms_tx,
             cli_result_rx: None,
             cli_outputs: Default::default(),
-            cli_draft: String::new(),
             service_error: None,
         }
     }
@@ -374,18 +387,18 @@ impl AppState {
 
     /// 从常驻服务恢复任务与消息（服务不可用时记横幅并保持空态）。
     fn restore_history(&mut self) {
-        let result = crate::agent_session::with_service(|svc| {
-            let tasks = storage_client::task_list(svc)?;
+        let result = crate::agent_session::with_dispatch(|t| {
+            let tasks = storage_client::task_list(t)?;
             let mut out = Vec::new();
             let mut failed: Vec<String> = Vec::new();
-            for t in tasks {
+            for task in tasks {
                 // 逐任务降级：单个任务消息读取失败只丢它自己的历史，
                 // 不让整个任务列表归零（原先用 ? 会连坐清空所有任务）。
-                match storage_client::task_messages(svc, t.id) {
-                    Ok(messages) => out.push((t, messages)),
+                match storage_client::task_messages(t, task.id) {
+                    Ok(messages) => out.push((task, messages)),
                     Err(e) => {
-                        failed.push(format!("任务 {}：{e:#}", t.id));
-                        out.push((t, Vec::new()));
+                        failed.push(format!("任务 {}：{e:#}", task.id));
+                        out.push((task, Vec::new()));
                     }
                 }
             }
@@ -397,6 +410,9 @@ impl AppState {
         match result {
             Ok(pairs) => {
                 self.service_error = None;
+                // 重建而非追加：retry_service 重连（如外部清空数据库后）必须
+                // 与服务存储对齐，否则旧任务会残留在内存列表里。
+                let mut restored = Vec::with_capacity(pairs.len());
                 for (task, messages) in pairs {
                     let mut app_task = AppTask {
                         id: task.id,
@@ -405,10 +421,12 @@ impl AppState {
                         active_tab: AppTab::Agent,
                         messages: Vec::new(),
                         draft: String::new(),
+                        cli_draft: String::new(),
                         attachments: Vec::new(),
                         model_name: task.model_name,
                         execution_mode: normalize_execution_mode(&task.execution_mode),
                         running: false,
+                        queued: false,
                         running_since: None,
                         activity: Vec::new(),
                     };
@@ -417,12 +435,19 @@ impl AppState {
                             app_task.messages.extend(msgs);
                         }
                     }
-                    self.tasks.push(app_task);
+                    restored.push(app_task);
                 }
-                if let Some(last) = self.tasks.last().map(|t| t.id) {
+                if let Some(last) = restored.last().map(|t| t.id) {
                     self.active_task = Some(last);
+                } else {
+                    self.active_task = None;
                 }
-                self.next_id = self.tasks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                self.next_id = restored.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                self.tasks = restored;
+                self.task_agents.clear();
+                self.cancel_flags.clear();
+                self.error_banner.clear();
+                self.cli_outputs.clear();
             }
             Err(e) => {
                 eprintln!("[harness] 常驻服务不可用：{e:#}");
@@ -439,8 +464,8 @@ impl AppState {
     /// 新建任务：内存建条目并经服务持久化（失败仅横幅提示，可继续用）。
     pub fn new_task(&mut self) {
         let title = format!("任务 {}", self.next_id);
-        let created = crate::agent_session::with_service(|svc| {
-            storage_client::task_create(svc, &title, None)
+        let created = crate::agent_session::with_dispatch(|t| {
+            storage_client::task_create(t, &title, None)
         });
         match created {
             Ok(task) => {
@@ -452,10 +477,12 @@ impl AppState {
                     active_tab: AppTab::Agent,
                     messages: Vec::new(),
                     draft: String::new(),
+                    cli_draft: String::new(),
                     attachments: Vec::new(),
                     model_name: task.model_name,
                     execution_mode: normalize_execution_mode(&task.execution_mode),
                     running: false,
+                    queued: false,
                     running_since: None,
                     activity: Vec::new(),
                 };
@@ -477,10 +504,12 @@ impl AppState {
                     active_tab: AppTab::Agent,
                     messages: Vec::new(),
                     draft: String::new(),
+                    cli_draft: String::new(),
                     attachments: Vec::new(),
                     model_name: None,
                     execution_mode: "auto".to_string(),
                     running: false,
+                    queued: false,
                     running_since: None,
                     activity: Vec::new(),
                 };
@@ -495,8 +524,8 @@ impl AppState {
         if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
             task.model_name = model_name.clone();
         }
-        let result = crate::agent_session::with_service(|svc| {
-            storage_client::task_set_model(svc, id, model_name.as_deref())
+        let result = crate::agent_session::with_dispatch(|t| {
+            storage_client::task_set_model(t, id, model_name.as_deref())
         });
         if let Err(e) = result {
             eprintln!("[harness] 保存任务模型失败：{e:#}");
@@ -513,8 +542,8 @@ impl AppState {
         } else {
             return;
         }
-        let result = crate::agent_session::with_service(|svc| {
-            storage_client::task_set_mode(svc, id, &mode)
+        let result = crate::agent_session::with_dispatch(|t| {
+            storage_client::task_set_mode(t, id, &mode)
         });
         if let Err(e) = result {
             eprintln!("[harness] 保存任务执行模式失败：{e:#}");
@@ -531,7 +560,7 @@ impl AppState {
             task.title = title.clone();
         }
         let result =
-            crate::agent_session::with_service(|svc| storage_client::task_rename(svc, id, &title));
+            crate::agent_session::with_dispatch(|t| storage_client::task_rename(t, id, &title));
         if let Err(e) = result {
             eprintln!("[harness] 保存任务标题失败：{e:#}");
         }
@@ -568,8 +597,8 @@ impl AppState {
                     .map(|t| t.id);
             }
         }
-        let result = crate::agent_session::with_service(|svc| {
-            storage_client::task_delete(svc, id)
+        let result = crate::agent_session::with_dispatch(|t| {
+            storage_client::task_delete(t, id)
         });
         if let Err(e) = result {
             eprintln!("[harness] 删除任务 {id} 失败：{e:#}");
@@ -588,11 +617,12 @@ impl AppState {
     /// [`cli_result_rx`](AppState::cli_result_rx)，随下一帧 flush 到输出区。
     pub fn run_cli_draft(&mut self) {
         let Some(id) = self.active_task else { return };
-        let command = self.cli_draft.trim().to_string();
+        let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else { return };
+        let command = task.cli_draft.trim().to_string();
         if command.is_empty() {
             return;
         }
-        self.cli_draft.clear();
+        task.cli_draft.clear();
         self.cli_outputs.entry(id).or_default().push(format!("opencopilet> {command}"));
 
         // 拆分命令行（简单空白分词，支持 config show / tool list github 等）。
@@ -687,10 +717,10 @@ impl AppState {
         if need_spawn {
             // 模型切换时先丢弃旧会话线程，避免它继续持有旧模型。
             self.task_agents.remove(&id);
-            // 每任务一对 (answers_tx, confirms_tx)；answers 是多生产者通道，
-            // 各任务的 tx 都连到同一个 rx，UI 按 task_id 路由互不覆盖。
-            let (answers_tx, answers_rx) = std::sync::mpsc::channel();
-            let (confirms_tx, confirms_rx) = std::sync::mpsc::channel();
+            // 克隆共享发送端：所有任务的会话线程写入同一个通道，UI 按
+            // task_id 路由（不新建通道、不覆盖 agent_answers / pending_confirm_rx）。
+            let answers_tx = self.answers_tx.clone();
+            let confirms_tx = self.confirms_tx.clone();
             let model_name = current_model_name.clone();
             match crate::agent_session::AgentSession::spawn(
                 answers_tx,
@@ -700,10 +730,6 @@ impl AppState {
             ) {
                 Ok(session) => {
                     self.task_agents.insert(id, TaskAgent { session });
-                    // 无条件替换接收端：重建会话（模型切换）时旧通道随旧线程
-                    // 失效，继续盯旧 rx 会丢掉新线程的全部事件（含 error）。
-                    self.agent_answers = Some(answers_rx);
-                    self.pending_confirm_rx = Some(confirms_rx);
                     self.service_error = None;
                 }
                 Err(e) => {
@@ -782,6 +808,8 @@ impl AppState {
                 }
                 if role == "stream" {
                     // 流式 token：追加到最后一条 assistant 消息（无则新建）。
+                    // 拿到名额后才会产生流式输出，顺带清除排队等待图标。
+                    task.queued = false;
                     if matches!(task.messages.last(), Some(ChatMessage::Assistant(_))) {
                         if let Some(ChatMessage::Assistant(existing)) = task.messages.last_mut() {
                             existing.push_str(&text);
@@ -792,6 +820,18 @@ impl AppState {
                     dirty = true;
                     continue;
                 }
+                if role == "queued" {
+                    // 排队等并行名额：只置侧栏等待图标，不进聊天流与活动日志。
+                    // 置 dirty 驱动重绘（图标出现）；清除侧发生在其它事件的
+                    // dirty 路径上，无需单独通知。
+                    if !task.queued {
+                        task.queued = true;
+                        dirty = true;
+                    }
+                    continue;
+                }
+                // 本轮拿到名额后的首个事件（开始执行/流式/终态）意味着不再排队。
+                task.queued = false;
                 if role == "file" {
                     // agent 生成文件：追加文件卡片（点选打开；不持久化）。
                     let path = std::path::PathBuf::from(&text);
@@ -957,6 +997,28 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// 回归：Agent 与 CLI 草稿按任务独立存储，切换活动任务不互相污染。
+    #[test]
+    fn drafts_are_per_task() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = isolate();
+        let mut s = AppState::new();
+        s.new_task();
+        s.new_task();
+        s.select_task(1);
+        s.tasks[0].draft = "给任务 1 的话".into();
+        s.tasks[0].cli_draft = "model list".into();
+        s.select_task(2);
+        // 切到任务 2 后，其草稿应为空，而不是带上任务 1 的文字。
+        assert_eq!(s.tasks[1].draft, "");
+        assert_eq!(s.tasks[1].cli_draft, "");
+        // 切回任务 1，草稿仍在原任务上。
+        s.select_task(1);
+        assert_eq!(s.tasks[0].draft, "给任务 1 的话");
+        assert_eq!(s.tasks[0].cli_draft, "model list");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn set_task_model_updates_selection() {
         let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1025,9 +1087,9 @@ pub(crate) mod tests {
 
         let mut s = AppState::new();
         s.new_task();
-        s.cli_draft = "model list".into();
+        s.tasks[0].cli_draft = "model list".into();
         s.run_cli_draft();
-        assert_eq!(s.cli_draft, "");
+        assert_eq!(s.tasks[0].cli_draft, "");
         // 命令回显立即出现
         assert_eq!(s.cli_outputs[&1][0], "opencopilet> model list");
 
@@ -1167,6 +1229,78 @@ pub(crate) mod tests {
         assert!(old_tx.send((1, "error".into(), "旧".into())).is_err());
     }
 
+    /// 两个并行任务共享同一 answers_tx：先启动任务的事件绝不能被后启动
+    /// 任务的会话覆盖通道而丢失（此前每 spawn 新建 channel 并覆盖 rx，
+    /// 导致先启动的任务一直停在「思考中」且确认弹窗永不出现）。
+    #[test]
+    fn parallel_tasks_share_answer_channel() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = isolate();
+        let mut s = AppState::new();
+        s.new_task(); // id=1
+        s.new_task(); // id=2
+
+        // 模拟两个任务各自的会话线程：clone 共享发送端，互不覆盖接收端。
+        let tx1 = s.answers_tx.clone();
+        let tx2 = s.answers_tx.clone();
+        tx1.send((1, "info".into(), "任务1 开始".into())).unwrap();
+        tx2.send((2, "info".into(), "任务2 开始".into())).unwrap();
+        tx1.send((1, "assistant".into(), "任务1 完成".into())).unwrap();
+        tx2.send((2, "assistant".into(), "任务2 完成".into())).unwrap();
+
+        assert!(s.poll_agent());
+        assert!(s.tasks[0]
+            .messages
+            .iter()
+            .any(|m| matches!(m, ChatMessage::Assistant(t) if t.contains("任务1 完成"))));
+        assert!(s.tasks[1]
+            .messages
+            .iter()
+            .any(|m| matches!(m, ChatMessage::Assistant(t) if t.contains("任务2 完成"))));
+        assert!(!s.tasks[0].running);
+        assert!(!s.tasks[1].running);
+    }
+
+    /// 排队事件驱动侧栏等待图标：queued 置位且不进消息流；
+    /// 本轮首个其它事件（开始执行/终态/错误）清除排队态。
+    #[test]
+    fn poll_agent_queued_flag_drives_sidebar_wait_icon() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = isolate();
+        let mut s = AppState::new();
+        s.new_task(); // id=1
+
+        s.tasks[0].running = true;
+        let tx = s.answers_tx.clone();
+
+        // queued 事件：置位排队态，不产生任何聊天消息。
+        tx.send((1, "queued".into(), String::new())).unwrap();
+        assert!(s.poll_agent());
+        assert!(s.tasks[0].queued, "queued 事件应置位排队态");
+        assert!(s.tasks[0].messages.is_empty(), "排队事件不得进消息流");
+        assert!(s.tasks[0].activity.is_empty(), "排队事件不得进活动日志");
+
+        // 拿到名额后的首个事件（▶ 开始执行 info）：清除排队态。
+        tx.send((1, "info".into(), "▶ 开始执行".into())).unwrap();
+        assert!(s.poll_agent());
+        assert!(!s.tasks[0].queued, "首个非 queued 事件应清除排队态");
+        assert!(s.tasks[0].running);
+
+        // 下一轮流式 token 同样先清除排队态（覆盖重复排队的后续轮次）。
+        s.tasks[0].queued = true;
+        tx.send((1, "stream".into(), "部分回答".into())).unwrap();
+        assert!(s.poll_agent());
+        assert!(!s.tasks[0].queued);
+
+        // 终态事件也清除排队态（排队中取消 → assistant 终止消息）。
+        s.tasks[0].queued = true;
+        tx.send((1, "assistant".into(), "⏹ 已停止（排队中取消）".into()))
+            .unwrap();
+        assert!(s.poll_agent());
+        assert!(!s.tasks[0].queued);
+        assert!(!s.tasks[0].running);
+    }
+
     #[test]
     fn history_restores_from_service_or_degrades() {
         let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1196,10 +1330,12 @@ pub(crate) mod tests {
             active_tab: AppTab::Agent,
             messages: Vec::new(),
             draft: String::new(),
+            cli_draft: String::new(),
             attachments: Vec::new(),
             model_name: None,
             execution_mode: "auto".into(),
             running: false,
+            queued: false,
             running_since: None,
             activity: Vec::new(),
         });
@@ -1210,10 +1346,12 @@ pub(crate) mod tests {
             active_tab: AppTab::Agent,
             messages: vec![ChatMessage::User("要删的".into())],
             draft: String::new(),
+            cli_draft: String::new(),
             attachments: Vec::new(),
             model_name: None,
             execution_mode: "auto".into(),
             running: false,
+            queued: false,
             running_since: None,
             activity: Vec::new(),
         });
@@ -1224,10 +1362,12 @@ pub(crate) mod tests {
             active_tab: AppTab::Agent,
             messages: Vec::new(),
             draft: String::new(),
+            cli_draft: String::new(),
             attachments: Vec::new(),
             model_name: None,
             execution_mode: "auto".into(),
             running: false,
+            queued: false,
             running_since: None,
             activity: Vec::new(),
         });

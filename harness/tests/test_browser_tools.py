@@ -138,3 +138,53 @@ def test_helpers_stdout_redirected_to_stderr(monkeypatch, capsys) -> None:
     captured = capsys.readouterr()
     assert captured.out == "", f"stdout 被污染：{captured.out!r}"
     assert "new_tab: F3DB" in captured.err
+
+
+# ---------------- 并行任务会话隔离 ----------------
+
+
+def test_sessions_isolated_per_task_key(monkeypatch) -> None:
+    """不同任务键各自持有独立的会话对象（浏览器/元素映射互不可见）。"""
+    monkeypatch.setattr(bt, "_get_daemon_env", lambda: {"BU_NAME": "bu-a"})
+
+    bt._sessions.clear()
+    try:
+        bt.set_session_key("task-1")
+        s1 = bt._current_session()
+        bt.set_session_key("task-2")
+        s2 = bt._current_session()
+        assert s1 is not s2
+        # 快照缓存按任务落位：task-1 的映射不会泄漏进 task-2。
+        bt.set_session_key("task-1")
+        bt._refresh_snapshot.__wrapped__ if hasattr(bt._refresh_snapshot, "__wrapped__") else None
+        bt._current_session().element_map["9"] = {"backendDOMNodeId": 9}
+        bt.set_session_key("task-2")
+        assert "9" not in bt._current_session().element_map
+        assert bt._current_session().element_map == {}
+    finally:
+        bt._sessions.clear()
+        bt.clear_session_key()
+
+
+def test_close_session_only_removes_target(monkeypatch) -> None:
+    """close_session 只回收指定任务的会话，其他任务不受影响。"""
+    stopped = []
+
+    def fake_stop(b):
+        stopped.append(b)
+
+    monkeypatch.setattr(bt, "_stop_browser_detached", fake_stop)
+    bt._sessions.clear()
+    try:
+        bt.set_session_key("task-1")
+        s1 = bt._current_session()
+        bt.set_session_key("task-2")
+        bt._current_session()
+        assert bt.close_session("task-1") is True
+        assert bt.close_session("task-1") is False  # 已摘除，重复关返回 False
+        assert stopped == [s1.browser] or stopped == [None]  # 未启动浏览器时 browser=None
+        bt.set_session_key("task-2")
+        assert "task-2" in bt._sessions
+    finally:
+        bt._sessions.clear()
+        bt.clear_session_key()

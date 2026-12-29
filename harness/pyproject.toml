@@ -8,7 +8,7 @@ dependencies = [
     "langgraph>=0.4",
     "langgraph-checkpoint-sqlite>=2.0",
     "langchain-openai>=0.3",
-    "langchain-mcp-adapters>=0.1",
+    "langchain-mcp-adapters>=0.3.2",
     "tavily-python>=0.5",
     "httpx>=0.27",
     "markdownify>=0.13",
@@ -26,6 +26,13 @@ dependencies = [
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+# mcp 2.x 是破坏性重写（RequestContext 等符号移除），langchain-mcp-adapters
+# 0.3.x 仍按 1.x API 编写；browser-use 1.0.12 虽锁 mcp==2.3.0，但只在未被
+# 本 harness 使用的 CLI 服务模块（browser_use.mcp.cli_mcp）导入 mcp，
+# 实际运行路径（browser_use.browser.Browser）不触碰。强制全仓 mcp 1.x。
+[tool.uv]
+override-dependencies = ["mcp>=1.24,<2.0"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/opencopilet_harness"]
