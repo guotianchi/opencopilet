@@ -121,6 +121,18 @@ pub fn task_messages(svc: &mut HarnessService, id: u64) -> Result<Vec<TaskMessag
     serde_json::from_value(data_of(&ev)?).context("解析 task.messages 结果失败")
 }
 
+/// 覆写任务线程里最后一条 assistant 回答（回写文件标记行，重启后可重建卡片）。
+pub fn task_update_answer(svc: &mut HarnessService, id: u64, answer: &str) -> Result<bool> {
+    let req = ChatRequest::manage(
+        format!("tua-{}", now_millis()),
+        "task.update_answer",
+        Some(serde_json::json!({ "id": id, "answer": answer })),
+    );
+    let ev = svc.manage(req, MANAGE_TIMEOUT)?;
+    let data = data_of(&ev)?;
+    Ok(data.get("updated").and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
 /// 一条已安装技能（市场或本地）。
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct SkillEntry {

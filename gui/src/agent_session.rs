@@ -11,6 +11,7 @@ use std::sync::{Arc, mpsc::Sender};
 use anyhow::Context;
 use opencopilet_agent::harness::{
     ChatMessage, ChatRequest, EventPoll, HarnessService, ModelSpec, StopConditions,
+    storage_client,
 };
 use opencopilet_common::config;
 
@@ -276,18 +277,6 @@ fn model_error_hint(raw: &str, model: &ModelSpec) -> String {
 }
 
 /// 跑一轮对话：发 chat 请求、消费事件流到 done/error。
-/// 卡片链路诊断日志：追加到 /tmp/opencopilet-card-diag.log（临时排查用）。
-fn diag_log(line: String) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/tmp/opencopilet-card-diag.log")
-    {
-        let _ = writeln!(f, "{}", line);
-    }
-}
-
 fn run_turn(
     answers: &Sender<AnswerEvent>,
     confirms: &Sender<ConfirmRequest>,
@@ -447,13 +436,9 @@ fn run_turn(
                 // 是历史遗留别名，始终为 None——必须回退读 ok。
                 if name == "write_file" {
                     let success = ev.tool_ok.or(ev.ok).unwrap_or(false);
-                    diag_log(format!("[card-diag] write_file tool_result: ok={success:?} tool_ok={:?} ev_ok={:?} result={result:?}", ev.tool_ok, ev.ok));
                     if success {
                         if let Some(path) = extract_written_path(&result, &workspace_for_events) {
-                            diag_log(format!("[card-diag] 收集: {path}"));
                             produced_files.push((turn_file_counter, path));
-                        } else {
-                            diag_log(format!("[card-diag] 提取路径失败: {result}"));
                         }
                     }
                 }
@@ -642,14 +627,12 @@ fn run_turn(
                 // **不能**把扫描结果写进 reported——否则下面 final 循环的
                 // reported.insert 会返回 false，卡片事件被吞（实测根因）。
                 for path in scan_new_files(&workspace_for_events, turn_start, &reported_files) {
-                    diag_log(format!("[card-diag] 扫描补进: {path}"));
                     turn_file_counter += 1;
                     produced_files.push((turn_file_counter, path));
                 }
                 // 只展示「最终文件」：回答文本中提到的文件（模型点名交付的）；
                 // 一个都没提到时回退为最后生成的 1 个文件。中间产物不进对话流。
                 let final_files = pick_final_files(&produced_files, &answer);
-                diag_log(format!("[card-diag] produced={:?} final={:?}", produced_files, final_files));
                 let mut file_marks = String::new();
                 let mut file_events: Vec<String> = Vec::new();
                 for path in final_files {
@@ -659,14 +642,24 @@ fn run_turn(
                         file_events.push(path);
                     }
                 }
-                // 先发固化回答（UI 拿它替换流式半成品；标记行由 UI 剥离，
-                // 不以文字渲染），再发 file 事件（卡片排在回答之后）。
-                // 顺序反了会把卡片插在半成品与固化之间，破坏半成品删除判定。
+                // 组装持久化回答（回答正文 + 文件标记行），本轮展示与
+                // 重启重建共用同一份。
                 let mut persisted = answer;
                 if !file_marks.is_empty() {
                     persisted.push_str("\n\n");
                     persisted.push_str(file_marks.trim_end());
                 }
+                // 先回写持久化回答：Python 侧（react 内层 deepagent / plan 的
+                // _persist_exchange）在 done 事件前已把不带标记的回答落库，
+                // 这里把带标记版本覆写回线程的最后一条 AIMessage，重启后
+                // from_task_message 才能解析出文件卡片。失败只降级为
+                // 「重启后无卡片」，不影响本轮展示。
+                if let Some(svc) = svc_guard.as_mut() {
+                    let _ = storage_client::task_update_answer(svc, task_id, &persisted);
+                }
+                // 先发固化回答（UI 拿它替换流式半成品；标记行由 UI 剥离，
+                // 不以文字渲染），再发 file 事件（卡片排在回答之后）。
+                // 顺序反了会把卡片插在半成品与固化之间，破坏半成品删除判定。
                 let _ = answers.send((task_id, "assistant".into(), persisted));
                 for path in file_events {
                     let _ = answers.send((task_id, "file".into(), path));

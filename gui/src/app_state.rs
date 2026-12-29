@@ -541,7 +541,7 @@ impl AppState {
         self.active_task = Some(id);
     }
 
-    /// 删除任务：内存状态与服务端存储一并移除。
+    /// 删除任务：内存状态、服务端存储与本地工作区目录一并移除。
     ///
     /// 删除的是当前任务时，选中切到相邻任务（无相邻则为空态）；
     /// 后台会话随 `task_agents` 条目 Drop 而结束；服务失败仅记日志。
@@ -549,6 +549,14 @@ impl AppState {
         self.task_agents.remove(&id);
         self.cli_outputs.remove(&id);
         self.error_banner.remove(&id);
+        // 本地工作区目录（含 inbox 附件与 agent 产物）：先算路径再删任务，
+        // 删完即使服务端失败也不再恢复。失败仅记日志，不阻塞任务删除。
+        let workspace = self.workspace_root_for(id);
+        if std::path::Path::new(&workspace).exists() {
+            if let Err(e) = std::fs::remove_dir_all(&workspace) {
+                eprintln!("[harness] 删除任务工作区 {workspace} 失败：{e:#}");
+            }
+        }
         if let Some(pos) = self.tasks.iter().position(|t| t.id == id) {
             self.tasks.remove(pos);
             // 删除的是当前选中：切到同位置的前一个（或新的第一个）。

@@ -49,6 +49,11 @@ def _handle_manage(req, storage) -> str:
         return result_ok(req.id, {"updated": ok})
     if req.action == "task.messages":
         return result_ok(req.id, storage.load_messages(int(payload.get("id", 0))))
+    if req.action == "task.update_answer":
+        ok = storage.update_last_answer(
+            int(payload.get("id", 0)), str(payload.get("answer", ""))
+        )
+        return result_ok(req.id, {"updated": ok})
     if req.action == "skill.list":
         return result_ok(req.id, skill_market.list_installed())
     if req.action == "skill.search":

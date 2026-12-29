@@ -13,6 +13,10 @@ dependencies = [
     "httpx>=0.27",
     "markdownify>=0.13",
     "docling>=2.0",
+    # RapidOCR 默认 onnxruntime 后端所需；缺失时 docling 回退到 torch
+    # 后端，其 PP-OCRv6 .pth 权重为老式 pickle 格式，在 torch>=2.6 下
+    # weights_only=True 会报 "not in the zipfile format"。
+    "onnxruntime>=1.20",
 ]
 
 [build-system]

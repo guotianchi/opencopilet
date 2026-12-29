@@ -112,6 +112,8 @@ struct MainWindow {
     model_menu_open: Option<u64>,
     /// 当前展开执行模式选择器的任务 id（None = 全部关闭）。
     mode_menu_open: Option<u64>,
+    /// 当前展开「+ 添加文件」菜单的任务 id（None = 全部关闭）。
+    add_file_menu_open: Option<u64>,
     /// 正在双击改名的任务 id（None = 无编辑态）。
     renaming_task: Option<u64>,
     /// 标题改名编辑框（进入编辑态时填入原标题，Enter 提交 / Esc 取消）。
@@ -201,6 +203,7 @@ impl MainWindow {
             task_menu_open: None,
             model_menu_open: None,
             mode_menu_open: None,
+            add_file_menu_open: None,
             renaming_task: None,
             rename_input,
             agent_scroll: gpui::ScrollHandle::new(),
@@ -749,6 +752,7 @@ impl Render for MainWindow {
                                         &self.agent_input,
                                         self.model_menu_open,
                                         self.mode_menu_open,
+                                        self.add_file_menu_open,
                                         &self.agent_scroll,
                                         &mut self.agent_last_len,
                                         &mut self.agent_last_tail_len,
@@ -832,6 +836,7 @@ fn agent_pane(
     agent_input_handle: &Entity<TextareaState>,
     model_menu_open: Option<u64>,
     mode_menu_open: Option<u64>,
+    add_file_menu_open: Option<u64>,
     scroll: &gpui::ScrollHandle,
     last_len: &mut usize,
     last_tail_len: &mut usize,
@@ -1141,6 +1146,7 @@ fn agent_pane(
                     &execution_mode,
                     task_id,
                     mode_menu_open,
+                    add_file_menu_open,
                     state.clone(),
                     cx,
                 ))
@@ -1323,6 +1329,127 @@ fn model_picker(
     picker.into_any_element()
 }
 
+/// 「+ 添加文件」选择器：叠在输入框左下角最左侧（执行模式胶囊左边）。
+///
+/// 点击 + 弹出向上菜单，选「添加本地文件」后弹系统文件选择框
+/// （prompt_for_paths），选中的文件走与粘贴相同的 inbox 复制链路。
+fn add_file_picker(
+    task_id: u64,
+    menu_open: Option<u64>,
+    state: Entity<AppState>,
+    cx: &mut Context<MainWindow>,
+) -> Vec<gpui::AnyElement> {
+    let menu_open = menu_open == Some(task_id);
+    let mut elements = vec![div()
+        .id(SharedString::from(format!("add-file-button-{task_id}")))
+        .absolute()
+        .bottom(px(8.))
+        .left(px(8.))
+        .occlude()
+        .rounded_md()
+        .px_2()
+        .py_1()
+        .bg(rgb(0x2a2a44))
+        .border_1()
+        .border_color(rgb(0x3d3d60))
+        .text_xs()
+        .text_color(rgb(0xc8c8e8))
+        .hover(|h| h.bg(rgb(0x36365a)).text_color(rgb(0xffffff)))
+        .child("+")
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            this.task_menu_open = None;
+            this.model_menu_open = None;
+            this.mode_menu_open = None;
+            this.add_file_menu_open = if menu_open { None } else { Some(task_id) };
+            cx.notify();
+        }))
+        .into_any_element()];
+
+    if menu_open {
+        elements.push(
+            div()
+                .id(SharedString::from(format!("add-file-items-{task_id}")))
+                .absolute()
+                .bottom(px(40.))
+                .left(px(8.))
+                .occlude()
+                .min_w(px(180.))
+                .rounded_md()
+                .bg(rgb(0x24243a))
+                .border_1()
+                .border_color(rgb(0x3a3a55))
+                .overflow_hidden()
+                .shadow_lg()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("add-file-item-local-{task_id}")))
+                        .px_3()
+                        .py_2()
+                        .text_sm()
+                        .whitespace_nowrap()
+                        .text_color(rgb(0xe0e0f0))
+                        .hover(|h| h.bg(rgb(0x3a3a55)))
+                        .child("添加本地文件")
+                        .on_click(cx.listener(
+                            move |this, _ev, window, cx| {
+                                this.add_file_menu_open = None;
+                                cx.notify();
+                                prompt_add_local_file(task_id, state.clone(), window, cx);
+                            },
+                        )),
+                )
+                .into_any_element(),
+        );
+    }
+    elements
+}
+
+/// 弹系统文件选择框；选中后复制进工作区 inbox 并加入附件条（与粘贴同链路）。
+fn prompt_add_local_file(
+    task_id: u64,
+    state: Entity<AppState>,
+    window: &mut Window,
+    cx: &mut Context<MainWindow>,
+) {
+    let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: true,
+        prompt: None,
+    });
+    cx.spawn_in(window, async move |weak, cx| {
+        let picked = match rx.await {
+            Ok(Ok(Some(paths))) => paths,
+            _ => return, // 取消或选择框出错
+        };
+        let _ = weak.update_in(cx, |_this, window, cx| {
+            let mut copied = Vec::new();
+            let mut errors = Vec::new();
+            for p in picked {
+                // 立即复制进 inbox：源文件之后可能被移动/删除（与粘贴一致）。
+                let ws = state.read(cx).workspace_root_for(task_id);
+                match app_state::copy_into_inbox(&ws, &p) {
+                    Ok(att) => copied.push(att),
+                    Err(e) => errors.push(format!("{}：{e:#}", p.display())),
+                }
+            }
+            state.update(cx, |s, _cx| {
+                if let Some(task) = s.tasks.iter_mut().find(|t| t.id == task_id) {
+                    task.attachments.extend(copied);
+                    if !errors.is_empty() {
+                        task.messages.push(app_state::ChatMessage::Info(format!(
+                            "附件添加失败：{}",
+                            errors.join("；")
+                        )));
+                    }
+                }
+            });
+            window.refresh();
+        });
+    })
+    .detach();
+}
+
 /// 执行模式选择器：叠在输入框左下角，菜单向上弹出。
 ///
 /// 胶囊与菜单均为 absolute 定位、挂在输入框容器的 relative 上下文内，
@@ -1339,7 +1466,7 @@ fn mode_picker(
         .id(SharedString::from(format!("mode-picker-button-{task_id}")))
         .absolute()
         .bottom(px(8.))
-        .left(px(8.))
+        .left(px(36.))
         .occlude()
         .rounded_md()
         .px_2()
@@ -1366,7 +1493,7 @@ fn mode_picker(
                 .id(SharedString::from(format!("mode-picker-items-{task_id}")))
                 .absolute()
                 .bottom(px(40.))
-                .left(px(8.))
+                .left(px(36.))
                 .occlude()
                 .min_w(px(220.))
                 .rounded_md()
@@ -1427,12 +1554,14 @@ fn mode_picker(
 }
 
 /// Agent 输入框：gpui-component Textarea，Change 写回草稿，回车触发发送。
-/// 左下角叠加执行模式胶囊，底部预留内边距避免文字压到胶囊。
+/// 左下角叠加 + 添加文件按钮（含弹出菜单）与执行模式胶囊，底部预留内边距
+/// 避免文字压到它们。
 fn agent_input(
     input: &Entity<TextareaState>,
     current_mode: &str,
     task_id: u64,
     mode_menu_open: Option<u64>,
+    add_file_menu_open: Option<u64>,
     state: Entity<AppState>,
     cx: &mut Context<MainWindow>,
 ) -> gpui::AnyElement {
@@ -1488,6 +1617,7 @@ fn agent_input(
                 }
             })
         )
+        .children(add_file_picker(task_id, add_file_menu_open, state, cx))
         .children(mode_picker(current_mode, task_id, mode_menu_open, cx))
         .into_any_element()
 }

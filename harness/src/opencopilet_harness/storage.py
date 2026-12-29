@@ -223,6 +223,46 @@ class Storage:
             # ToolMessage 等过程消息不回放
         return out
 
+    def update_last_answer(self, task_id: int, answer: str) -> bool:
+        """覆写线程里最后一条 AIMessage 的内容（GUI 回写文件标记行用）。
+
+        run_turn 在 done 时把 `[文件: 路径]` 标记附到最终回答尾部，但此时
+        Python 侧（react 模式的内层 deepagent / plan 模式的 _persist_exchange）
+        已把不带标记的回答落库。这里用同 id 消息经 add_messages 的 upsert
+        语义原地替换，消息位置与其余内容不变。
+        """
+        from langchain_core.messages import AIMessage
+
+        cfg = self._thread_config(task_id)
+        with self._lock:
+            if self.checkpointer.get_tuple(cfg) is None:
+                return False
+        from langgraph.graph import END, START, MessagesState, StateGraph
+
+        last: Any = None
+        with self._lock:
+            g = StateGraph(MessagesState)
+            g.add_node("reader", lambda state: {})
+            g.add_edge(START, "reader")
+            g.add_edge("reader", END)
+            app = g.compile(checkpointer=self.checkpointer)
+            state = app.get_state(cfg)
+            for m in reversed((state.values or {}).get("messages") or []):
+                if type(m).__name__ == "AIMessage":
+                    last = m
+                    break
+        if last is None or str(getattr(last, "content", "")).strip() == answer.strip():
+            return last is not None
+
+        with self._lock:
+            g2 = StateGraph(MessagesState)
+            g2.add_node("w", lambda state: {"messages": [AIMessage(content=answer, id=last.id)]})
+            g2.add_edge(START, "w")
+            g2.add_edge("w", END)
+            app2 = g2.compile(checkpointer=self.checkpointer)
+            app2.invoke({"messages": []}, cfg)
+        return True
+
     def close(self) -> None:
         with self._lock:
             try:
