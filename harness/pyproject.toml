@@ -17,6 +17,10 @@ dependencies = [
     # 后端，其 PP-OCRv6 .pth 权重为老式 pickle 格式，在 torch>=2.6 下
     # weights_only=True 会报 "not in the zipfile format"。
     "onnxruntime>=1.20",
+    # 浏览器原子操作：只用其 Browser(kind="chromium") 独立实例与
+    # browser_harness CDP helpers，不启用内置 LLM Agent（主 agent 直接驱动）。
+    # 1.0 重写了 API（BrowserSession 等已移除），锁定大版本。
+    "browser-use>=1.0,<2.0",
 ]
 
 [build-system]

@@ -306,10 +306,14 @@ fn run_turn(
         .collect();
     // 与 deepagents 内建工具名对齐（LocalShellBackend 装配出 execute 而非 shell）：
     // shell 命令（rm/mv 等删除破坏性操作）、写文件、改文件都需 HITL 确认。
+    // browser_click / browser_type：浏览器点击与填表有外发副作用（提交表单、
+    // 触发不可逆动作），需确认；浏览/截图/抽取是只读的，不打扰。
     let dangerous = vec![
         "execute".to_string(),
         "write_file".to_string(),
         "edit_file".to_string(),
+        "browser_click".to_string(),
+        "browser_type".to_string(),
     ];
     let workspace = std::env::var("HOME")
         .map(|home| format!("{home}/OpenCopilet/workspace/task-{task_id}"))

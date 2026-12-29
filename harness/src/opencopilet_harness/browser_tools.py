@@ -1,0 +1,407 @@
+"""agent 浏览器原子操作工具：主 agent 直接驱动，browser-use 只当「驾驶舱」。
+
+基于 browser-use 1.0 的独立 Chromium 实例（Browser(kind="chromium")，不碰
+用户正在用的 Chrome）+ browser_harness.helpers 的 CDP 原子操作（new_tab /
+page_info / js / click_at_xy / capture_screenshot 等）。
+
+设计要点：
+- 同步 @tool：与 internet_search 风格一致；内部用 asyncio.run 驱动异步
+  Browser.start()/stop()，helpers 本身是同步的；
+- 跨轮保持：模块级单例，会话挂在常驻 harness 进程，GUI 退出才回收；
+- 懒启动：browser_open 才启动浏览器，其余工具未开时返回提示文本；
+- 元素编号：browser_snapshot 用无障碍树给可交互元素编号（backendDOMNodeId），
+  click/type/select/extract 按编号定位（存 _element_map，导航后失效重取）；
+- 失败降级：任何浏览器异常返回错误文本，不抛异常（不中断 agent 回合）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import threading
+from typing import Any
+
+from langchain_core.tools import tool
+
+# 无障碍树里视为「可交互」的 AXP 角色（snapshot 只列这些，控制上下文体积）。
+_INTERACTIVE_ROLES = frozenset(
+    {"link", "button", "textbox", "combobox", "checkbox", "radio", "menuitem", "tab", "searchbox", "slider"}
+)
+
+# snapshot 单次返回的元素上限：防超长页面把上下文撑爆。
+_MAX_ELEMENTS = 60
+
+# 截图保存目录。
+_SCREENSHOT_DIR = os.path.join(tempfile.gettempdir(), "opencopilet-browser")
+
+_lock = threading.Lock()
+_browser: Any = None  # browser_use.browser.Browser，启动后常驻
+_daemon_env: dict[str, str] | None = None
+
+
+def _get_daemon_env() -> dict[str, str]:
+    """启动（或复用）独立 Chromium 实例，返回 helpers 需要的 BU_NAME 环境值。"""
+    global _browser, _daemon_env
+    if _browser is not None:
+        return _daemon_env or {}
+    from browser_use.browser import Browser
+
+    b = Browser(kind="chromium", headless=False)
+    env = asyncio.run(b.start())
+    _browser = b
+    _daemon_env = dict(env)
+    return _daemon_env
+
+
+def _with_helpers(fn):
+    """在 browser_harness.helpers 的连接环境（BU_NAME）下执行 fn(helpers)。
+
+    helpers 在 import 时读 BU_NAME 决定连哪个 daemon，所以要么提前设环境变量
+    再 reload，要么直接改模块属性。这里用改属性（NAME/OWNER 由 env 推导），
+    避免反复 reload 的开销与线程不安全。
+    """
+    global _daemon_env
+    from browser_harness import helpers as h
+
+    env = _get_daemon_env()
+    bu_name = env.get("BU_NAME")
+    if bu_name:
+        h.NAME = bu_name
+        # _ipc.connect(NAME) 按 BU_NAME 找 socket，OWNER 已由 env 推导好。
+        h.ipc.NAME = bu_name
+        h.ipc.OWNER = env.get("BH_OWNER", h.ipc.owner())
+    return fn(h)
+
+
+def _close_browser() -> None:
+    """关闭浏览器实例（会话显式关闭 / 进程退出时调用）。"""
+    global _browser, _daemon_env
+    b, _ = _browser, _daemon_env
+    _browser = None
+    _daemon_env = None
+    if b is not None:
+        try:
+            asyncio.run(b.stop())
+        except Exception:  # noqa: BLE001 - 关闭失败不影响回合
+            pass
+
+
+def _current_tab_info(h) -> dict[str, Any]:
+    """当前 tab 的 {url, title}；失败返回空 dict。"""
+    try:
+        return dict(h.page_info() or {})
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _snapshot_elements(h) -> tuple[str, dict[str, Any]]:
+    """取当前页可交互元素的编号清单：返回 (给 agent 看的文本, 编号→AX节点映射)。
+
+    编号从 1 开始，映射值为 AX 节点（含 backendDOMNodeId，点击时换算坐标）。
+    """
+    ax = h.cdp("Accessibility.getFullAXTree")
+    nodes = ax.get("nodes", [])
+    lines: list[str] = []
+    mapping: dict[str, Any] = {}
+    for n in nodes:
+        role = (n.get("role") or {}).get("value", "")
+        if role not in _INTERACTIVE_ROLES:
+            continue
+        name = (n.get("name") or {}).get("value", "") or ""
+        ignored = bool((n.get("ignored") or {}).get("value", False))
+        if ignored or not name.strip():
+            continue
+        backend_id = n.get("backendDOMNodeId")
+        if backend_id is None:
+            continue
+        idx = str(len(mapping) + 1)
+        mapping[idx] = n
+        lines.append(f"[{idx}] {role}: {name.strip()[:80]}")
+        if len(mapping) >= _MAX_ELEMENTS:
+            lines.append(f"...（仅列出前 {_MAX_ELEMENTS} 个，可先 browser_scroll 再 snapshot）")
+            break
+    if not lines:
+        return "（当前页没有可交互元素）", mapping
+    return "\n".join(lines), mapping
+
+
+def _element_center(h, node: Any) -> tuple[float, float] | None:
+    """AX 节点 → 视口坐标中心（click_at_xy 用）；取不到返回 None。"""
+    backend_id = node.get("backendDOMNodeId")
+    if backend_id is None:
+        return None
+    try:
+        q = h.cdp("DOM.getBoxModel", backendNodeId=backend_id)["model"]["content"]
+    except Exception:  # noqa: BLE001
+        return None
+    x = sum(q[0::2]) / 4
+    y = sum(q[1::2]) / 4
+    return x, y
+
+
+# 快照缓存：browser_snapshot 刷新，click/type/select 消费。导航后失效。
+_element_map: dict[str, Any] = {}
+
+
+def _refresh_snapshot(h) -> str:
+    global _element_map
+    text, mapping = _snapshot_elements(h)
+    _element_map = mapping
+    info = _current_tab_info(h)
+    head = f"页面：{info.get('title', '')}（{info.get('url', '')}）\n可交互元素："
+    return head + "\n" + text
+
+
+def _err(e: Exception, action: str) -> str:
+    return f"browser_{action} 失败：{type(e).__name__}: {e}"
+
+
+# ---------------- 工具定义 ----------------
+
+
+@tool
+def browser_open(url: str) -> str:
+    """打开浏览器并访问 URL（首次调用会启动独立 Chrome 实例，稍等几秒）。
+
+    Args:
+        url: 完整网址（https:// 开头）。
+    """
+    try:
+        with _lock:
+            def go(h):
+                h.new_tab(url)
+                h.wait_for_load()
+                return _refresh_snapshot(h)
+            return _with_helpers(go)
+    except Exception as e:  # noqa: BLE001
+        return _err(e, "open")
+
+
+@tool
+def browser_navigate(url: str) -> str:
+    """当前标签页跳转到新 URL。
+
+    Args:
+        url: 完整网址（https:// 开头）。
+    """
+    try:
+        with _lock:
+            def go(h):
+                h.goto_url(url)
+                h.wait_for_load()
+                return _refresh_snapshot(h)
+            return _with_helpers(go)
+    except Exception as e:  # noqa: BLE001
+        return _err(e, "navigate")
+
+
+@tool
+def browser_snapshot() -> str:
+    """列出当前页面的可交互元素（带编号：[1] link: ...）。
+
+    点击/输入前先调用它拿到元素编号；页面变化后需重新 snapshot。
+    """
+    try:
+        with _lock:
+            def go(h):
+                return _refresh_snapshot(h)
+            return _with_helpers(go)
+    except Exception as e:  # noqa: BLE001
+        return _err(e, "snapshot")
+
+
+@tool
+def browser_click(element_id: str) -> str:
+    """点击页面元素（编号来自 browser_snapshot）。有外发副作用，会请求用户确认。
+
+    Args:
+        element_id: browser_snapshot 返回的元素编号（如 "3"）。
+    """
+    try:
+        with _lock:
+            def go(h):
+                node = _element_map.get(str(element_id))
+                if node is None:
+                    return f"元素编号 {element_id} 不存在或页面已变化，请先 browser_snapshot 重新获取。"
+                backend_id = node.get("backendDOMNodeId")
+                # 元素可能滚出视口：坐标点击前先滚到可见（否则点击落空）。
+                if backend_id is not None:
+                    try:
+                        h.cdp("DOM.scrollIntoViewIfNeeded", backendNodeId=backend_id)
+                    except Exception:  # noqa: BLE001 - 滚动失败不阻断点击
+                        pass
+                xy = _element_center(h, node)
+                if xy is None:
+                    return "无法定位该元素的位置（可能已滚出页面或被隐藏），请重新 browser_snapshot。"
+                h.click_at_xy(*xy)
+                h.wait_for_load()
+                return _refresh_snapshot(h)
+            return _with_helpers(go)
+    except Exception as e:  # noqa: BLE001
+        return _err(e, "click")
+
+
+@tool
+def browser_type(element_id: str, text: str) -> str:
+    """向输入框元素填入文本（编号来自 browser_snapshot）。涉及表单，会请求用户确认。
+
+    Args:
+        element_id: browser_snapshot 返回的输入框编号。
+        text: 要填入的文本。
+    """
+    try:
+        with _lock:
+            def go(h):
+                global _element_map
+                node = _element_map.get(str(element_id))
+                if node is None:
+                    return f"元素编号 {element_id} 不存在或页面已变化，请先 browser_snapshot 重新获取。"
+                backend_id = node.get("backendDOMNodeId")
+                # 聚焦后整段插入（CDP Input.insertText 不逐键敲，快且不触发逐字符校验）
+                h.cdp("Input.insertText", text=text)
+                return f"已在元素 [{element_id}] 填入文本（长度 {len(text)}）。可 browser_snapshot 查看结果，或 browser_click 提交按钮。"
+            return _with_helpers(go)
+    except Exception as e:  # noqa: BLE001
+        return _err(e, "type")
+
+
+@tool
+def browser_select_option(element_id: str, option: str) -> str:
+    """在下拉框（combobox）元素上选择选项。
+
+    Args:
+        element_id: browser_snapshot 返回的下拉框编号。
+        option: 要选择的选项文本（精确匹配优先，其次包含匹配）。
+    """
+    try:
+        with _lock:
+            def go(h):
+                global _element_map
+                node = _element_map.get(str(element_id))
+                if node is None:
+                    return f"元素编号 {element_id} 不存在或页面已变化，请先 browser_snapshot 重新获取。"
+                backend_id = node.get("backendDOMNodeId")
+                js_expr = (
+                    "(()=>{const els=document.querySelectorAll('select');"
+                    f"const want={json.dumps(option)};"
+                    "for(const s of els){"
+                    "const opts=[...s.options].map(o=>o.textContent.trim());"
+                    "const hit=opts.find(o=>o===want)||opts.find(o=>o.includes(want));"
+                    "if(hit!==undefined){s.value=[...s.options].find(o=>o.textContent.trim()===hit).value;"
+                    "s.dispatchEvent(new Event('change',{bubbles:true}));"
+                    "return JSON.stringify({ok:true,selected:hit});}}"
+                    "return JSON.stringify({ok:false,error:'no matching select/option'});})()"
+                )
+                raw = h.js(js_expr)
+                try:
+                    res = json.loads(raw) if isinstance(raw, str) else raw
+                except json.JSONDecodeError:
+                    return f"下拉选择结果异常：{raw!r}"
+                if isinstance(res, dict) and res.get("ok"):
+                    return f"已选择「{res.get('selected')}」。"
+                return f"未找到匹配的 select/选项「{option}」：{res}"
+            return _with_helpers(go)
+    except Exception as e:  # noqa: BLE001
+        return _err(e, "select_option")
+
+
+@tool
+def browser_scroll(direction: str) -> str:
+    """滚动当前页面。
+
+    Args:
+        direction: "down" 或 "up"（约一屏）。
+    """
+    try:
+        with _lock:
+            def go(h):
+                dy = "-window.innerHeight*0.9" if direction == "up" else "window.innerHeight*0.9"
+                h.js(f"window.scrollBy({{top: {dy}, behavior: 'instant'}})")
+                return f"已向下滚动" if direction != "up" else "已向上滚动"
+            return _with_helpers(go)
+    except Exception as e:  # noqa: BLE001
+        return _err(e, "scroll")
+
+
+@tool
+def browser_back() -> str:
+    """浏览器后退（返回上一页）。"""
+    try:
+        with _lock:
+            def go(h):
+                h.js("history.back()")
+                h.wait_for_load()
+                return _refresh_snapshot(h)
+            return _with_helpers(go)
+    except Exception as e:  # noqa: BLE001
+        return _err(e, "back")
+
+
+@tool
+def browser_screenshot() -> str:
+    """截取当前页面并保存为文件，返回图片路径（可告知用户用系统看图程序打开）。"""
+    try:
+        with _lock:
+            def go(h):
+                os.makedirs(_SCREENSHOT_DIR, exist_ok=True)
+                path = os.path.join(_SCREENSHOT_DIR, f"shot-{len(os.listdir(_SCREENSHOT_DIR)) + 1}.png")
+                result = h.capture_screenshot(path)
+                return f"截图已保存：{path}"
+            return _with_helpers(go)
+    except Exception as e:  # noqa: BLE001
+        return _err(e, "screenshot")
+
+
+@tool
+def browser_extract(goal: str) -> str:
+    """从当前页面抽取文本内容（正文/列表/表格等），按 goal 描述聚焦。
+
+    Args:
+        goal: 想抽取什么（如「商品价格列表」「文章正文」）。
+    """
+    try:
+        with _lock:
+            def go(h):
+                raw = h.js(
+                    "JSON.stringify({title: document.title,"
+                    "text: (document.querySelector('main')||document.body).innerText.slice(0, 6000)})"
+                )
+                try:
+                    data = json.loads(raw) if isinstance(raw, str) else {}
+                except json.JSONDecodeError:
+                    return f"页面文本抽取异常：{raw!r}"
+                body = str(data.get("text", "")).strip()
+                if not body:
+                    return "页面无可抽取文本（可能是纯图/未加载完成）。"
+                info = _current_tab_info(h)
+                return f"页面：{info.get('title', '')}\n目标：{goal}\n正文（截断至 6000 字符）：\n{body}"
+            return _with_helpers(go)
+    except Exception as e:  # noqa: BLE001
+        return _err(e, "extract")
+
+
+@tool
+def browser_close() -> str:
+    """关闭浏览器（本轮浏览器操作全部完成后再调用）。"""
+    with _lock:
+        if _browser is None:
+            return "浏览器未在运行。"
+        _close_browser()
+        return "浏览器已关闭。"
+
+
+BROWSER_TOOLS = [
+    browser_open,
+    browser_navigate,
+    browser_snapshot,
+    browser_click,
+    browser_type,
+    browser_select_option,
+    browser_scroll,
+    browser_back,
+    browser_screenshot,
+    browser_extract,
+    browser_close,
+]

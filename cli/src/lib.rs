@@ -239,7 +239,12 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
             headers: entry.headers.clone(),
         })
         .collect();
-    let dangerous = vec!["write_file".to_string(), "shell".to_string()];
+    let dangerous = vec![
+        "write_file".to_string(),
+        "shell".to_string(),
+        "browser_click".to_string(),
+        "browser_type".to_string(),
+    ];
     let workspace_root = std::env::current_dir().context("读取当前目录失败")?;
 
     let mut sub = opencopilet_agent::harness::HarnessSubprocess::spawn()?;

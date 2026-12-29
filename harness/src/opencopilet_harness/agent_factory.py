@@ -17,6 +17,7 @@ from deepagents.backends.local_shell import LocalShellBackend
 from .confirm import ConfirmBridge, DangerousToolConfirmMiddleware
 from .cancellation import check_cancelled
 from .docling_read import convert_document_or_error, is_docling_supported
+from .browser_tools import BROWSER_TOOLS
 from .events import (
     args_summary,
     event_info,
@@ -97,7 +98,7 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
 
     # 外网搜索：Tavily。强度档位由 GUI 写入 config.toml，工具每次调用自行读盘，
     # 因此这里无需把档位随请求传入（见 web_search._read_level）。
-    tools = [internet_search, *mcp_tools]
+    tools = [internet_search, *mcp_tools, *BROWSER_TOOLS]
 
     # skill 目录（固定 ~/.agents/skills/，与 Rust 侧 scan_skills 同源）。
     # 存在才传给 create_deep_agent（挂 SkillsMiddleware，渐进式按需加载）。
@@ -129,7 +130,7 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
         model=llm,
         tools=tools,
         system_prompt=(
-            "你是 OpenCopilet 助手，可以调用 MCP 工具、文件系统工具与外网搜索完成任务。"
+            "你是 OpenCopilet 助手，可以调用 MCP 工具、文件系统工具、浏览器工具与外网搜索完成任务。"
             "需要时效性或外部事实时调用 internet_search（可传 time_range 限定 day/week/"
             "month/year 缩小时间范围），并用它给出的 URL 作为信息来源。"
             "接到复杂任务先用 write_todos 拆解清单，逐项推进并保持清单更新。"
@@ -138,6 +139,13 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
             "运行 skill 中的脚本时：脚本位于该 skill 的 scripts/ 子目录，用 SKILL.md "
             "path 字段指向的绝对路径拼出绝对脚本路径再 execute，不要用相对路径"
             "（当前工作目录是任务工作区，不含 skill 脚本）。"
+            "浏览器操作：需要真实网页交互（点击/填表/登录态页面）时用 browser_* 工具。"
+            "流程固定为 browser_open(url) → browser_snapshot() 拿元素编号 → 按"
+            "编号 browser_click / browser_type → browser_extract 抽取内容 → 结束后 "
+            "browser_close。页面变化（点击跳转/提交）后必须重新 snapshot 再操作。"
+            "纯静态公开信息优先 internet_search 或 read_file，不要开浏览器。"
+            "不要主动登录用户账号或提交含个人信息的表单——这些操作会触发用户确认弹窗，"
+            "等待用户允许后再继续。"
         ),
         middleware=middleware,
         checkpointer=checkpointer,
