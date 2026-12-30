@@ -17,7 +17,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from typing_extensions import TypedDict
 
-from .agent_factory import build_agent, run_streaming
+from .agent_factory import _usage_callbacks, build_agent, run_streaming
 from .cancellation import check_cancelled
 from .events import (
     event_plan_created,
@@ -79,6 +79,7 @@ def _llm_text(req: ChatRequest, system: str, user: str) -> str:
             temperature=0.3,
             max_tokens=8192,  # 长清单/长方案场景防模型侧截断
             timeout=max(30, int(req.stop.timeout_sec)),  # 防端点 hang 死整轮
+            callbacks=_usage_callbacks(req),  # 非流式调用同样计用量
         )
         resp = llm.invoke([
             SystemMessage(content=system),
@@ -107,6 +108,7 @@ def _llm_json(req: ChatRequest, system: str, user: str) -> dict[str, Any] | None
         streaming=False,
         temperature=0,
         timeout=max(30, int(req.stop.timeout_sec)),  # 防端点 hang 死整轮
+        callbacks=_usage_callbacks(req),  # 非流式调用同样计用量
     )
     for _ in range(_STRUCT_MAX_ATTEMPTS):
         try:

@@ -19,9 +19,14 @@ gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }
 # gpui 0.3 核心无输入组件，macOS 上普通打字走 IME 管线（不走 key_down），
 # 自制 on_key_down 输入框收不到字符；用成熟组件库。
-gpui-component = "1.0"
+# 用量页签的多序列折线图（LineChart 链式 .y()/.stroke()/.name()）在 1.2.0
+# 尚未发版（crates.io 1.2.0 = 2026-12-28 单序列），锁 main 分支 commit。
+gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "1f2938c2a321dfd5de0bdfd0c8f8d88200d35048" }
 # Lucide 图标资产（icons/eye.svg 等）：应用必须 .with_assets 注册，否则 SVG 画空白。
-gpui-kit-assets = "1.0"
+# 与 gpui-component 同源（同一 git commit）：crates.io 版与 git 版 links 冲突。
+gpui-kit-assets = { git = "https://github.com/longbridge/gpui-component", rev = "1f2938c2a321dfd5de0bdfd0c8f8d88200d35048" }
+# 用量页日期换算（civil date → epoch ms；与 gpui-component 同一 jiff 主版本）。
+jiff = { version = "1.0", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 # 设置窗口内直接编辑 config.toml（读盘 + 保存前校验）。

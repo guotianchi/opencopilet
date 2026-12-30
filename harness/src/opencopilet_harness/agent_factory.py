@@ -33,6 +33,7 @@ from .events import (
     summarize_content,
 )
 from .protocol import ChatRequest, McpServerSpec
+from .usage_recorder import UsageRecorder
 from .web_search import internet_search
 
 
@@ -65,6 +66,25 @@ def _build_mcp_tools(servers: list[McpServerSpec]) -> tuple[list[Any], list[str]
     return tools, []
 
 
+def _usage_callbacks(req: ChatRequest) -> list[Any]:
+    """用量采集回调（每次 LLM 调用结束写 usage_log）；采集失败不影响执行。
+
+    sessions.db 路径与 Storage 同源（HOME 优先，测试隔离生效）。
+    """
+    try:
+        from .storage import default_db_path
+
+        return [
+            UsageRecorder(
+                default_db_path(),
+                req.model.name,
+                req.task_id,
+            )
+        ]
+    except Exception:  # noqa: BLE001 - 统计挂不上就放弃，不挡对话
+        return []
+
+
 def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
                 checkpointer: Any = None):
     """按请求装配 Deep Agent。返回 (agent, warnings)。
@@ -89,6 +109,10 @@ def build_agent(req: ChatRequest, bridge: ConfirmBridge | None = None,
         base_url=req.model.base_url,
         api_key=SecretStr(req.model.api_key),
         streaming=True,
+        # 流式响应也下发 usage（OpenAI 系 stream_options.include_usage）；
+        # 实测三个配置端点均支持且在末帧返回 usage。
+        stream_usage=True,
+        callbacks=_usage_callbacks(req),
         # 子任务要产出完整清单/长文档；不设上限时兼容端点的默认输出额度
         # 会在中途切断（表现为"仅包含 1 个景点/1 项美食"式截断）。
         # 16384：生成 PPT/长文档的脚本（如 pptxgenjs 生成脚本）单次可达

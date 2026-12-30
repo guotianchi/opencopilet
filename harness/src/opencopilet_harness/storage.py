@@ -1,4 +1,4 @@
-"""任务存储：sessions.db（tasks 元数据表 + LangGraph SqliteSaver）。
+"""任务存储：sessions.db（tasks 元数据表 + usage_log 用量表 + LangGraph SqliteSaver）。
 
 设计见 design.md §3：thread_id = task_id；task.messages 从 checkpointer
 线程状态读出映射为 {role, content}。WAL 模式。
@@ -15,6 +15,8 @@ from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.sqlite import SqliteSaver
+
+from .usage_recorder import ensure_usage_table
 
 
 def default_db_path() -> str:
@@ -46,6 +48,7 @@ class Storage:
             self._conn.execute(
                 "ALTER TABLE tasks ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'auto'"
             )
+        ensure_usage_table(self._conn)
         self._conn.commit()
         self._lock = threading.Lock()
         self.checkpointer = SqliteSaver(self._conn)
@@ -269,6 +272,54 @@ class Storage:
                 self._conn.close()
             except sqlite3.Error:
                 pass
+
+    # ---------- usage_log（模型用量统计，写入方是 usage_recorder） ----------
+
+    def usage_stats(self, start_ms: int, end_ms: int, granularity: str) -> dict[str, Any]:
+        """按时间范围聚合用量：totals + 按「hour/day」分桶的时间序列。
+
+        桶按本地时区划分（datetime(ts, 'localtime')）；granularity 非法按 day。
+        cached_tokens 为 NULL（端点未上报）的行不计入缓存聚合，缓存序列该桶为 null。
+        """
+        bucket = (
+            "strftime('%Y-%m-%dT%H:00:00', ts_ms / 1000, 'unixepoch', 'localtime')"
+            if granularity == "hour"
+            else "strftime('%Y-%m-%dT00:00:00', ts_ms / 1000, 'unixepoch', 'localtime')"
+        )
+        with self._lock:
+            totals = self._conn.execute(
+                "SELECT COALESCE(SUM(requests), 0), COALESCE(SUM(input_tokens), 0),"
+                " COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cached_tokens), 0)"
+                " FROM usage_log WHERE ts_ms >= ? AND ts_ms <= ?",
+                (start_ms, end_ms),
+            ).fetchone()
+            buckets = self._conn.execute(
+                f"SELECT {bucket} AS b, COALESCE(SUM(requests), 0),"
+                " COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),"
+                " COALESCE(SUM(cached_tokens), 0), SUM(cached_tokens IS NOT NULL)"
+                " FROM usage_log WHERE ts_ms >= ? AND ts_ms <= ? GROUP BY b ORDER BY b",
+                (start_ms, end_ms),
+            ).fetchall()
+        return {
+            "granularity": granularity,
+            "totals": {
+                "requests": int(totals[0]),
+                "input_tokens": int(totals[1]),
+                "output_tokens": int(totals[2]),
+                "cached_tokens": int(totals[3]),
+            },
+            "buckets": [
+                {
+                    "bucket": str(r[0]),
+                    "requests": int(r[1]),
+                    "input_tokens": int(r[2]),
+                    "output_tokens": int(r[3]),
+                    # 该桶所有行都未上报缓存：cached=null，GUI 按缺省处理
+                    "cached_tokens": int(r[4]) if r[5] else None,
+                }
+                for r in buckets
+            ],
+        }
 
 
 def row_to_dict(payload: Any) -> Any:

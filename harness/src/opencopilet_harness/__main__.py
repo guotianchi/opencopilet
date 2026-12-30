@@ -63,6 +63,14 @@ def _handle_manage(req, storage) -> str:
             int(payload.get("id", 0)), str(payload.get("answer", ""))
         )
         return result_ok(req.id, {"updated": ok})
+    if req.action == "usage.stats":
+        # 参数：start_ms / end_ms（epoch 毫秒，含端），granularity = hour | day。
+        stats = storage.usage_stats(
+            int(payload.get("start_ms", 0)),
+            int(payload.get("end_ms", 0)),
+            str(payload.get("granularity", "day")),
+        )
+        return result_ok(req.id, stats)
     if req.action == "skill.list":
         return result_ok(req.id, skill_market.list_installed())
     if req.action == "skill.search":

@@ -11,9 +11,63 @@ use gpui::{
     WindowOptions,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_component::{ActiveTheme, Icon, IconName};
+use gpui_component::select::{Select, SelectState};
+// time 模块经 lib.rs `pub use time::{calendar, date_picker, ...}` 再导出。
+use gpui_component::date_picker::{DatePicker, DatePickerState, DatePickerEvent};
+use gpui_component::{chart::LineChart, calendar::Date, ActiveTheme, Icon, IconName};
 
 use opencopilet_common::config;
+
+/// 折线图数据点：一个时间桶的输入 / 输出 / 缓存序列值。
+struct UsagePoint {
+    /// x 轴标签（短格式，抽稀由 x_tick_count 控制）。
+    label: String,
+    input: f64,
+    output: f64,
+    /// 端点未上报缓存的桶为 None（画 0）。
+    cached: Option<f64>,
+}
+
+/// 时间桶起点转短标签：天粒度 `12-30`，小时粒度 `30日 14时`。
+fn short_bucket(bucket: &str, hourly: bool) -> String {
+    // 桶格式固定 `2026-12-30T14:00:00`；截取所需段即可。
+    let bytes = bucket.as_bytes();
+    if hourly && bytes.len() >= 13 {
+        format!("{}日 {}时", &bucket[8..10], &bucket[11..13])
+    } else if bytes.len() >= 10 {
+        bucket[5..10].to_string()
+    } else {
+        bucket.to_string()
+    }
+}
+
+/// 悬浮明细数值格式：千分位。
+fn usage_value_text(value: f64) -> String {
+    let n = value as u64;
+    let s = n.to_string();
+    let mut out = String::new();
+    let bytes = s.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(*b as char);
+    }
+    out
+}
+
+/// 缓存命中总览卡：时间范围内从未上报缓存时显示 —。
+fn format_cached_total(cached: u64, stats: &opencopilet_agent::harness::storage_client::UsageStats) -> String {
+    let reported = stats
+        .buckets
+        .iter()
+        .any(|b| b.cached_tokens.is_some());
+    if reported {
+        cached.to_string()
+    } else {
+        "—".to_string()
+    }
+}
 
 /// 设置窗口页签。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +80,8 @@ pub enum SettingsPage {
     Tools,
     /// 技能：已安装列表 + 市场搜索/安装。
     Skills,
+    /// 用量：模型调用量统计（请求数 / 输入输出 tokens / 缓存命中）。
+    Usage,
 }
 
 /// 模型表单输入框下标：0=模型名 1=API 根地址 2=API 密钥。
@@ -191,6 +247,14 @@ pub struct SettingsWindow {
     pub skill_loaded: bool,
     /// LangSmith API key 输入框（打开窗口时预填当前配置值）。
     pub langsmith_key_input: Entity<InputState>,
+    /// 用量页：日期范围选择器（默认一个月前 ~ 今天）。
+    pub usage_date_range: Entity<DatePickerState>,
+    /// 用量页：粒度选择（按小时 / 按天，Select 的 String 项）。
+    pub usage_granularity: Entity<SelectState<Vec<String>>>,
+    /// 用量页：最近一次查询结果；None = 尚未查询。
+    pub usage_stats: Option<opencopilet_agent::harness::storage_client::UsageStats>,
+    /// 用量页：查询失败提示。
+    pub usage_error: Option<String>,
     /// 操作结果提示。
     pub status: Option<String>,
 }
@@ -247,6 +311,24 @@ impl SettingsWindow {
             // 已安装技能列表的过滤输入框。
             let skill_filter_input =
                 cx.new(|cx| InputState::new(window, cx).placeholder("筛选已安装技能（名称 / 描述 / 仓库）"));
+            // 用量页：日期范围（默认 一个月前 ~ 今天）+ 粒度下拉（按天）。
+            let now_civil = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
+            let date_civil = now_civil.date();
+            let today = jiff::civil::date(date_civil.year(), date_civil.month(), date_civil.day());
+            let month_ago = today - jiff::ToSpan::months(1);
+            let usage_date_range = cx.new(|cx| {
+                let mut picker = DatePickerState::range(window, cx);
+                picker.set_date(Date::Range(Some(month_ago), Some(today)), window, cx);
+                picker
+            });
+            let usage_granularity = cx.new(|cx| {
+                SelectState::new(
+                    vec!["按天".to_string(), "按小时".to_string()],
+                    Some(gpui_component::IndexPath::default()),
+                    window,
+                    cx,
+                )
+            });
             if !ls_initial.is_empty() {
                 langsmith_key_input.update(cx, |input, cx| {
                     input.set_value(
@@ -262,6 +344,8 @@ impl SettingsWindow {
                     mcp_editor,
                     langsmith_key_input,
                     skill_filter_input,
+                    usage_date_range,
+                    usage_granularity,
                     window,
                     cx,
                 )
@@ -276,9 +360,33 @@ impl SettingsWindow {
         mcp_editor: Entity<TextareaState>,
         langsmith_key_input: Entity<InputState>,
         skill_filter_input: Entity<InputState>,
+        usage_date_range: Entity<DatePickerState>,
+        usage_granularity: Entity<SelectState<Vec<String>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // 用量页：日期范围变化即重新查询（Change 是唯一事件；选完完整范围才查）。
+        cx.subscribe_in(&usage_date_range, window, |this, _picker, ev, window, cx| {
+            let DatePickerEvent::Change(value) = ev;
+            if value.is_complete() {
+                this.refresh_usage_stats(window, cx);
+            }
+        })
+        .detach();
+        // 用量页：粒度变化即重新查询。
+        cx.subscribe_in(
+            &usage_granularity,
+            window,
+            |this: &mut SettingsWindow,
+             _select,
+             _ev: &gpui_component::select::SelectEvent<Vec<String>>,
+             window,
+             cx| {
+                let _ = _ev; // Confirm 携带选中值；状态由 SelectState 自持
+                this.refresh_usage_stats(window, cx);
+            },
+        )
+        .detach();
         // 技能页操作提示自动消失：轮询定时器 20s 后清理 skill_status。
         cx.spawn_in(window, async move |weak, cx| {
             loop {
@@ -317,6 +425,10 @@ impl SettingsWindow {
             skill_status_stale: false,
             skill_loaded: false,
             langsmith_key_input,
+            usage_date_range,
+            usage_granularity,
+            usage_stats: None,
+            usage_error: None,
             status: None,
         }
     }
@@ -331,6 +443,58 @@ impl SettingsWindow {
                 self.skill_status = Some(format!("读取技能列表失败：{e:#}"));
             }
         }
+    }
+
+    /// 用量页日期范围（毫秒，含端）；范围不完整时 None。
+    fn usage_range_ms(&self, cx: &App) -> Option<(u64, u64)> {
+        let value = self.usage_date_range.read(cx).date_time();
+        let start = value.start()?.date();
+        let end = value.end()?.date();
+        // 本地时区的当日 00:00 / 次日 00:00（含端：end 当天整天）。
+        let tz = jiff::tz::TimeZone::system();
+        let start_ms = start
+            .to_datetime(jiff::civil::Time::midnight())
+            .to_zoned_datetime(tz.clone())
+            .ok()?;
+        let end_next = end.tomorrow().unwrap_or(end);
+        let end_ms = end_next
+            .to_datetime(jiff::civil::Time::midnight())
+            .to_zoned_datetime(tz)
+            .ok()?;
+        Some((
+            start_ms.timestamp().as_millisecond() as u64,
+            end_ms.timestamp().as_millisecond() as u64 - 1,
+        ))
+    }
+
+    /// 用量页粒度：按小时 / 按天（默认按天）。
+    fn usage_granularity(&self, cx: &App) -> &'static str {
+        match self.usage_granularity.read(cx).selected_value() {
+            Some(s) if s == "按小时" => "hour",
+            _ => "day",
+        }
+    }
+
+    /// 查询用量统计（usage.stats；失败显示错误文案，保留旧数据）。
+    pub fn refresh_usage_stats(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some((start_ms, end_ms)) = self.usage_range_ms(cx) else {
+            return; // 范围未选完整：等用户选完再查
+        };
+        let granularity = self.usage_granularity(cx);
+        match crate::agent_session::with_dispatch(|t| {
+            opencopilet_agent::harness::storage_client::usage_stats(
+                t, start_ms, end_ms, granularity,
+            )
+        }) {
+            Ok(stats) => {
+                self.usage_stats = Some(stats);
+                self.usage_error = None;
+            }
+            Err(e) => {
+                self.usage_error = Some(format!("查询用量失败：{e:#}"));
+            }
+        }
+        cx.notify();
     }
 
 
@@ -1319,6 +1483,199 @@ impl SettingsWindow {
             .into_any_element()
     }
 
+    /// 用量页：筛选行（日期范围 + 粒度 + 刷新）→ 总览四卡 → 三线折线图。
+    fn render_usage_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        // 进入页签且从未查询过：先查一次（日期默认值在 open() 已设置）。
+        if self.usage_stats.is_none() && self.usage_error.is_none() {
+            self.refresh_usage_stats(window, cx);
+        }
+
+        let series: Vec<UsagePoint> = self
+            .usage_stats
+            .as_ref()
+            .map(|stats| {
+                stats
+                    .buckets
+                    .iter()
+                    .map(|b| UsagePoint {
+                        label: short_bucket(&b.bucket, stats.granularity == "hour"),
+                        input: b.input_tokens as f64,
+                        output: b.output_tokens as f64,
+                        cached: b.cached_tokens.map(|v| v as f64),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // 折线图 x 轴刻度数：小时粒度太密时抽稀。
+        let x_ticks = series.len().clamp(2, 8);
+
+        let has_cached = series.iter().any(|d| d.cached.is_some());
+
+        let chart = LineChart::new(series)
+            .x(|d| d.label.clone())
+            .y(|d| d.input)
+            .stroke(gpui::Hsla::from(rgb(0x4c6ef5)))
+            .name("输入 tokens")
+            .y(|d| d.output)
+            .stroke(gpui::Hsla::from(rgb(0x2f9e44)))
+            .name("输出 tokens")
+            .y(|d| d.cached.unwrap_or(0.0))
+            .stroke(gpui::Hsla::from(rgb(0xf59f00)))
+            .name("缓存命中")
+            .y_axis(true)
+            .x_tick_count(x_ticks)
+            .tooltip_value(|_, value| usage_value_text(value).into())
+            .id("usage-line-chart")
+            .accessibility_label("模型用量折线图");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(div().text_lg().child("用量"))
+            // 筛选行：日期范围 + 粒度 + 手动刷新。
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(DatePicker::new(&self.usage_date_range).w(px(240.)))
+                    .child(
+                        // 按 story 标准用法直接给 Select 设宽（不包 wrapper div：
+                        // Select 内部 size_full() 需要父高度，包一层会塌成 0 高，
+                        // 触发器/弹层 bounds 异常导致下拉显示不全）。
+                        Select::new(&self.usage_granularity)
+                            .w(px(120.))
+                            .menu_width(px(120.)),
+                    )
+                    .child(
+                        div()
+                            .id("usage-refresh")
+                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .bg(rgb(0x3b5bdb))
+                            .hover(|s| s.bg(rgb(0x4c6ef5)))
+                            .text_sm()
+                            .text_color(rgb(0xffffff))
+                            .child("查询")
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.refresh_usage_stats(window, cx);
+                            })),
+                    ),
+            )
+            // 错误提示。
+            .children(self.usage_error.clone().map(|e| {
+                div().text_xs().text_color(rgb(0xff6b6b)).child(e)
+            }))
+            // 总览四卡（用户点「查询」或改筛选前展示上次结果）。
+            .child(self.render_usage_totals(cx))
+            // 图表 + 图例。
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .h(px(300.))
+                    .child(chart)
+                    .child(Self::usage_legend(has_cached)),
+            )
+            // 空数据提示。
+            .when(
+                self.usage_stats
+                    .as_ref()
+                    .is_some_and(|s| s.totals.requests == 0),
+                |body| {
+                    body.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0x8888a0))
+                            .child("所选时间范围内暂无调用记录（统计自用量功能启用后开始）"),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+
+    /// 总览四卡：总请求次数 / 输入 tokens / 输出 tokens / 缓存命中。
+    fn render_usage_totals(&self, _cx: &App) -> gpui::AnyElement {
+        let cards: [(SharedString, String); 4] = match self.usage_stats.as_ref() {
+            Some(stats) => [
+                ("总请求次数".into(), stats.totals.requests.to_string()),
+                ("总输入 tokens".into(), stats.totals.input_tokens.to_string()),
+                ("总输出 tokens".into(), stats.totals.output_tokens.to_string()),
+                (
+                    "缓存命中 tokens".into(),
+                    format_cached_total(stats.totals.cached_tokens, stats),
+                ),
+            ],
+            None => [
+                ("总请求次数".into(), "—".into()),
+                ("总输入 tokens".into(), "—".into()),
+                ("总输出 tokens".into(), "—".into()),
+                ("缓存命中 tokens".into(), "—".into()),
+            ],
+        };
+        div()
+            .flex()
+            .gap_3()
+            .children(cards.into_iter().map(|(label, value)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_1()
+                    .rounded_md()
+                    .p_3()
+                    .bg(rgb(0x24243a))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x8888a0))
+                            .child(label.to_string()),
+                    )
+                    .child(div().text_xl().child(value))
+            }))
+            .into_any_element()
+    }
+
+    /// 图例：色块 + 名称（组件库无内建图例）。
+    fn usage_legend(has_cached: bool) -> gpui::AnyElement {
+        let entries: Vec<(u32, &str, bool)> = vec![
+            (0x4c6ef5, "输入 tokens", true),
+            (0x2f9e44, "输出 tokens", true),
+            (0xf59f00, "缓存命中", has_cached),
+        ];
+        div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .children(entries.into_iter().filter_map(|(color, label, show)| {
+                if !show {
+                    return None;
+                }
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .size_2()
+                                .rounded(px(2.))
+                                .bg(rgb(color)),
+                        )
+                        .child(div().text_xs().text_color(rgb(0xa0a0b8)).child(label)),
+                )
+            }))
+            .into_any_element()
+    }
+
     /// 技能页：上部「新增技能」按钮（打开技能市场窗口）+ 已安装技能列表（来源标签 + 卸载）。
     fn render_skills_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let _ = window;
@@ -1890,6 +2247,7 @@ impl gpui::Render for SettingsWindow {
         let nav_mcp = nav("MCP 服务", SettingsPage::Mcp, "nav-mcp");
         let nav_tools = nav("工具配置", SettingsPage::Tools, "nav-tools");
         let nav_skills = nav("技能", SettingsPage::Skills, "nav-skills");
+        let nav_usage = nav("用量", SettingsPage::Usage, "nav-usage");
 
         // 右侧面板
         let panel = match self.page {
@@ -1898,6 +2256,7 @@ impl gpui::Render for SettingsWindow {
             SettingsPage::Mcp => self.render_mcp_panel(&cfg, window, cx),
             SettingsPage::Tools => self.render_tools_panel(&cfg, window, cx),
             SettingsPage::Skills => self.render_skills_panel(window, cx),
+            SettingsPage::Usage => self.render_usage_panel(window, cx),
         };
 
         let nav_about = nav_about
@@ -1930,6 +2289,12 @@ impl gpui::Render for SettingsWindow {
         let nav_skills = nav_skills
             .on_click(cx.listener(|this, _ev, _window, cx| {
                 this.page = SettingsPage::Skills;
+                this.status = None;
+                cx.notify();
+            }));
+        let nav_usage = nav_usage
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.page = SettingsPage::Usage;
                 this.status = None;
                 cx.notify();
             }));
@@ -1975,7 +2340,8 @@ impl gpui::Render for SettingsWindow {
                             .child(nav_models)
                             .child(nav_mcp)
                             .child(nav_tools)
-                            .child(nav_skills),
+                            .child(nav_skills)
+                            .child(nav_usage),
                     )
                     // 右侧面板
                     .child(
