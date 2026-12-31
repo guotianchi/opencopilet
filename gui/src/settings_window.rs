@@ -3,6 +3,7 @@
 //! 模型与 MCP 均为列表管理：列表上方「新建」表单（或点编辑展开），保存/取消；
 //! 工具配置只读扫描 `~/.agents/skills/` 子目录。
 
+use std::os::unix::fs::PermissionsExt;
 use std::sync::mpsc::Receiver;
 
 use anyhow::Context as _;
@@ -12,6 +13,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::select::{Select, SelectState};
+use gpui_component::switch::Switch;
 // time 模块经 lib.rs `pub use time::{calendar, date_picker, ...}` 再导出。
 use gpui_component::date_picker::{DatePicker, DatePickerState, DatePickerEvent};
 use gpui_component::{chart::LineChart, calendar::Date, ActiveTheme, Icon, IconName};
@@ -1098,6 +1100,79 @@ impl SettingsWindow {
             .into_any_element()
     }
 
+    /// 保存关闭按钮行为（`close_on_click = false` 隐藏窗口 / `true` 关闭窗口并退出），写入 config.toml。
+    fn save_close_button_action(&mut self, close_on_click: bool, cx: &mut Context<Self>) {
+        let result = config::load().and_then(|mut cfg| {
+            cfg.close_button_action =
+                Some(if close_on_click { "close" } else { "hide" }.to_string());
+            config::save(&cfg)
+        });
+        self.status = Some(match &result {
+            Ok(()) => format!(
+                "关闭按钮行为已设为：{}",
+                if close_on_click {
+                    "关闭窗口并退出"
+                } else {
+                    "隐藏窗口"
+                }
+            ),
+            Err(e) => format!("保存失败：{e:#}"),
+        });
+        cx.notify();
+    }
+
+    /// 窗口关闭按钮行为开关（左右滑动；默认关闭 = 点关闭按钮隐藏窗口）。
+    fn render_close_button_action(
+        &self,
+        cfg: &config::Config,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let close_on_click = !config::close_button_hides_window(cfg.close_button_action.as_deref());
+        let this = cx.weak_entity();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x666680))
+                    .child("关闭：点左上角关闭按钮仅隐藏窗口，程序留在后台运行，点任务栏/Dock 图标再次显示；开启：直接关闭窗口并退出程序"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Switch::new("close-button-action-toggle")
+                            .checked(close_on_click)
+                            .color(rgb(0x7950f2))
+                            .accessibility_label("点击关闭按钮直接关闭窗口")
+                            .on_change(move |checked, _window, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.save_close_button_action(*checked, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if close_on_click {
+                                rgb(0xe0e0f0)
+                            } else {
+                                rgb(0xa0a0b8)
+                            })
+                            .child(if close_on_click {
+                                "开启（直接关闭窗口）"
+                            } else {
+                                "关闭（隐藏窗口）"
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// 保存 LangSmith 追踪配置（开关沿用当前状态机不变；key 取输入框，trim）。
     fn save_langsmith(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
         let key = self
@@ -1195,8 +1270,205 @@ impl SettingsWindow {
         std::process::Command::new(opener).arg(path).spawn().map(|_| ())
     }
 
-    /// 「关于」页：目录信息列表（路径 + 说明 + 打开按钮）。
-    fn render_about_panel(cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// 卸载 OpenCopilet。
+    ///
+    /// 卸载需写 /Applications、/usr/local，故在 `with administrator privileges` 的 root
+    /// 上下文执行 helper 脚本（弹系统密码框、root 删除文件、把成败写入本次专属状态文件）。
+    /// root 上下文连不上用户的 WindowServer，不能直接弹提示，所以由 GUI 侧（普通用户会话）
+    /// 独立轮询本次状态文件来弹对应提示；真正成功后才 pkill 关闭仍打开的 GUI。
+    ///
+    /// 三个关键点（均为实测踩坑后修正）：
+    /// - 状态/脚本/日志路径按本次 pid+时间戳命名：上一次由 root 创建的旧文件普通用户删不掉，
+    ///   复用固定路径会误读旧 OK，导致还没输密码就提前弹「已成功卸载」且不再关闭 GUI。
+    /// - 轮询线程与卸载 osascript 解耦：后者在 root 脚本跑完后可能不立即返回，不能把提示
+    ///   和关闭挂在它的 .status() 之后。
+    /// - CLI 用绝对路径 /usr/bin/id 判断 root，避免 Finder 启动受限 PATH 导致误判走 sudo 卡死。
+    ///
+    /// 卸载结束后把本次专属日志同步到 /tmp/ocp_uninstall.log（chmod 666，用户可读）。
+    fn uninstall_app(&mut self, cx: &mut Context<Self>) {
+        fn append_to(path: &str, log_line: &str) {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(f, "{log_line}");
+            }
+        }
+        let token = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        );
+        let status_path = format!("/tmp/ocp_uninstall_status_{token}");
+        let script_path = format!("/tmp/ocp_uninstall_{token}.sh");
+        let log_path = format!("/tmp/ocp_uninstall_{token}.log");
+        append_to(&log_path, &format!("== uninstall_app 开始 pid={}", std::process::id()));
+
+        // root 上下文脚本：不调用 CLI（CLI 在 Finder 受限 PATH + 无 TTY 的提权环境里
+        // 曾反复卡在 sudo/删除循环），而是直接用绝对路径 /bin/rm 逐个删除安装文件，
+        // 每删一个路径立即打日志；最后校验关键路径真删 → 同步日志 → 写 OK/FAIL。
+        let helper = format!(
+            "#!/bin/bash\n\
+             set -u\n\
+             echo RUNNING > {status_path}\n\
+             echo \"[helper] 脚本开始 用户=$(/usr/bin/id -u)\" >> {log_path}\n\
+             for p in /Applications/OpenCopilet.app /usr/local/bin/opencopilet /usr/local/bin/uv /usr/local/bin/uvx /usr/local/uv /usr/local/uvx /usr/local/env /usr/local/env.fish /usr/local/share/opencopilet; do\n\
+               echo \"[helper] 删除 $p\" >> {log_path}\n\
+               /bin/rm -rf \"$p\" >> {log_path} 2>&1\n\
+               echo \"[helper] 删除 $p 退出=$?\" >> {log_path}\n\
+             done\n\
+             echo \"[helper] 移除 pkg 收据\" >> {log_path}\n\
+             /usr/sbin/pkgutil --forget com.tianruan.opencopilet >> {log_path} 2>&1 || true\n\
+             cp {log_path} /tmp/ocp_uninstall.log 2>/dev/null || true\n\
+             chmod 666 /tmp/ocp_uninstall.log 2>/dev/null || true\n\
+             if [ -e /Applications/OpenCopilet.app ] || [ -e /usr/local/bin/opencopilet ]; then\n\
+               echo \"[helper] 结果=FAIL\" >> {log_path}\n\
+               echo FAIL > {status_path}\n\
+             else\n\
+               echo \"[helper] 结果=OK\" >> {log_path}\n\
+               echo OK > {status_path}\n\
+             fi\n"
+        );
+        let _ = std::fs::write(&script_path, helper);
+        let _ = std::fs::set_permissions(
+            &script_path,
+            std::fs::Permissions::from_mode(0o755),
+        );
+        append_to(&log_path, &format!("helper 脚本已写入 {script_path}"));
+
+        // 线程 A：只负责触发 root 卸载（弹系统密码框）。osascript 在卸载完成后可能不立即
+        // 返回（授权服务收尾），所以绝不能把弹提示/关闭挂在这条命令的 .status() 之后。
+        let script_for_a = format!(
+            "do shell script \"bash {script_path}\" with administrator privileges"
+        );
+        let log_a = log_path.clone();
+        std::thread::spawn(move || {
+            append_to(&log_a, "-- [线程A] 开始执行 osascript 卸载");
+            let st = std::process::Command::new("/usr/bin/osascript")
+                .args(["-e", &script_for_a])
+                .status();
+            append_to(&log_a, &format!("-- [线程A] osascript 退出: {st:?}"));
+        });
+
+        // 线程 B：独立轮询本次专属状态文件，驱动提示与关闭，与线程 A 的 osascript 解耦。
+        // 只有本次脚本真正写出 OK/FAIL 才动作，彻底避免旧状态残留导致的提前弹出。
+        let status_for_ui = status_path.clone();
+        let log_b = log_path.clone();
+        std::thread::spawn(move || {
+            // 线程 B 的每一步同时写专属日志与固定日志，便于 `cat /tmp/ocp_uninstall.log` 看到全貌。
+            let log_both = |line: &str| {
+                append_to(&log_b, line);
+                append_to("/tmp/ocp_uninstall.log", line);
+            };
+            log_both("-- [线程B] 开始轮询本次卸载状态");
+            // 最多等 180 秒（授权等待可能较久），每 0.5 秒查一次。
+            let mut notified_running = false;
+            let mut result = None;
+            for _ in 0..360 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let status = std::fs::read_to_string(&status_path)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                // 密码已输入、开始删除文件时发一条非阻塞系统通知（窗口不在前台也可见）。
+                if status == "RUNNING" && !notified_running {
+                    notified_running = true;
+                    log_both("-- [线程B] 检测到 RUNNING，发送「卸载中」系统通知");
+                    let _ = std::process::Command::new("/usr/bin/osascript")
+                        .args([
+                            "-e",
+                            "display notification \"正在清理应用与依赖，请稍候…\" with title \"OpenCopilet 正在卸载\"",
+                        ])
+                        .spawn();
+                }
+                if status == "OK" || status == "FAIL" {
+                    result = Some(status);
+                    break;
+                }
+            }
+            let status = result.unwrap_or_else(|| "TIMEOUT".to_string());
+            log_both(&format!("-- [线程B] 结果={status}"));
+
+            let (kind, msg) = match status.as_str() {
+                "OK" => (
+                    "informational",
+                    "OpenCopilet 已成功卸载（已保留 ~/.config/opencopilet 数据）",
+                ),
+                "FAIL" => ("critical", "卸载失败，请查看 /tmp/ocp_uninstall.log 后重试"),
+                _ => ("critical", "卸载超时或未执行，请查看 /tmp/ocp_uninstall.log 排查"),
+            };
+            // 授权对话框收尾稍等再弹，避免提示被吞；保持短延迟以免拉长等待感。
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let alert = format!(
+                "display alert \"{msg}\" buttons {{\"好\"}} default button {{\"好\"}} as {kind}"
+            );
+            log_both(&format!("-- [线程B] 启动 alert: {alert}"));
+            // 不把关闭挂在 alert 的 .status() 之后：osascript 在弹完 alert 后可能不返回，
+            // 那样 pkill 永远不会执行。用 try_wait 轮询，用户点「好」即退出；最多等 30 秒兜底。
+            let mut child = std::process::Command::new("/usr/bin/osascript")
+                .args(["-e", &alert])
+                .spawn();
+            for _ in 0..60 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if let Ok(child_ref) = child.as_mut() {
+                    if let Ok(Some(st)) = child_ref.try_wait() {
+                        log_both(&format!("-- [线程B] alert 退出: {st:?}"));
+                        break;
+                    }
+                }
+            }
+
+            if status == "OK" {
+                log_both("-- [线程B] 关闭 GUI（进程内 exit）");
+                // 线程 B 就运行在 GUI 进程内：直接终止自身，不依赖 pkill 按进程名匹配
+                // （macOS LaunchServices 启动的 .app 实际进程名/命令行可能不是可执行文件名，
+                // pkill 实测返回 exit 1 找不到目标）。exit 前日志已写盘。
+                std::process::exit(0);
+            }
+            log_both("-- [线程B] 完成");
+        });
+
+        self.status = Some(
+            "正在请求管理员权限…输入密码后将开始卸载，清理应用与依赖可能需要几十秒，请稍候，勿关闭窗口。"
+                .to_string(),
+        );
+        cx.notify();
+
+        // 卸载中提示：检测到 RUNNING（密码已输入、删除开始）后，在主线程把状态文字
+        // 切换为「正在卸载中…」，删除完成时切为「卸载完成，正在关闭…」。
+        cx.spawn(async move |weak, cx| {
+            for _ in 0..360 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let s = std::fs::read_to_string(&status_for_ui)
+                    .map(|x| x.trim().to_string())
+                    .unwrap_or_default();
+                let text = match s.as_str() {
+                    "RUNNING" => Some("正在卸载中，请稍候…（正在清理应用与依赖，可能需要几十秒）"),
+                    "OK" => Some("卸载完成，正在关闭…"),
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.status = Some(text.to_string());
+                        cx.notify();
+                    });
+                    if s == "OK" || s == "FAIL" {
+                        return;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 「关于」页：目录信息列表（路径 + 说明 + 打开按钮）+ 卸载入口。
+    fn render_about_panel(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let list = div()
             .flex()
             .flex_col()
@@ -1295,6 +1567,34 @@ impl SettingsWindow {
                             )),
                     )
                     .child(div().text_xs().text_color(rgb(0x55556a)).child("开发者：郭天池")),
+            )
+            // 卸载：删除安装文件与收据（保留用户数据），在新终端跑 CLI。
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(rgb(0x2a2a3a))
+                    .child(
+                        div()
+                            .id("app-uninstall")
+                            .rounded_md()
+                            .px_4()
+                            .py_2()
+                            .bg(rgb(0x9f1f1f))
+                            .hover(|h| h.bg(rgb(0xb02b2b)))
+                            .text_sm()
+                            .text_color(rgb(0xffffff))
+                            .child("卸载 OpenCopilet")
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.uninstall_app(cx);
+                            })),
+                    )
+                    .children(self.status.clone().map(|t| {
+                        div().text_xs().text_color(rgb(0xff8787)).child(t)
+                    })),
             )
             .into_any_element()
     }
@@ -1442,7 +1742,7 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// 工具配置页：联网搜索、LangSmith 两个小节，分割线隔开。
+    /// 工具配置页：联网搜索、LangSmith、关闭按钮行为三个小节，分割线隔开。
     fn render_tools_panel(
         &mut self,
         cfg: &config::Config,
@@ -1451,6 +1751,7 @@ impl SettingsWindow {
     ) -> gpui::AnyElement {
         let levels_row = self.render_web_search_levels(cfg, cx);
         let langsmith_section = self.render_langsmith_section(cfg, window, cx);
+        let close_action_row = self.render_close_button_action(cfg, cx);
         div()
             .flex()
             .flex_col()
@@ -1480,6 +1781,17 @@ impl SettingsWindow {
             .child(div().h(px(1.)).w_full().bg(rgb(0x2a2a3a)))
             // 小节二：LangSmith 追踪。
             .child(langsmith_section)
+            // 分割线：LangSmith 与关闭按钮行为之间。
+            .child(div().h(px(1.)).w_full().bg(rgb(0x2a2a3a)))
+            // 小节三：窗口关闭按钮行为（默认隐藏窗口）。
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().text_color(rgb(0x748ffc)).child("窗口关闭按钮"))
+                    .child(close_action_row),
+            )
             .into_any_element()
     }
 
@@ -2251,7 +2563,7 @@ impl gpui::Render for SettingsWindow {
 
         // 右侧面板
         let panel = match self.page {
-            SettingsPage::About => Self::render_about_panel(cx),
+            SettingsPage::About => self.render_about_panel(cx),
             SettingsPage::Models => self.render_models_panel(&cfg, window, cx),
             SettingsPage::Mcp => self.render_mcp_panel(&cfg, window, cx),
             SettingsPage::Tools => self.render_tools_panel(&cfg, window, cx),

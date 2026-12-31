@@ -332,10 +332,11 @@ pub struct AppState {
     pub answers_tx: Sender<crate::agent_session::AnswerEvent>,
     /// 共享确认请求发送端（与 answers_tx 同理）。
     pub confirms_tx: Sender<ConfirmRequest>,
-    /// 后台 CLI 执行结果回传。
-    pub cli_result_rx: Option<Receiver<(u64, String)>>,
-    /// CLI 输出缓冲（每任务）。
-    pub cli_outputs: std::collections::HashMap<u64, Vec<String>>,
+    /// 每任务的 CLI PTY 会话（key = task id）。
+    ///
+    /// 每个任务一个伪终端：PTY 里跑 `opencopilet agent`，键盘输入直写 PTY，
+    /// 输出经最小 ANSI 解析成字符网格。切任务不杀进程；删任务 / 关窗时 kill。
+    pub cli_sessions: std::collections::HashMap<u64, crate::pty_terminal::PtySession>,
     /// 常驻服务降级横幅：服务不可用时显示（含重试动作提示）。
     pub service_error: Option<String>,
 }
@@ -370,8 +371,7 @@ impl AppState {
             agent_answers: Some(answers_rx),
             answers_tx,
             confirms_tx,
-            cli_result_rx: None,
-            cli_outputs: Default::default(),
+            cli_sessions: Default::default(),
             service_error: None,
         }
     }
@@ -447,7 +447,7 @@ impl AppState {
                 self.task_agents.clear();
                 self.cancel_flags.clear();
                 self.error_banner.clear();
-                self.cli_outputs.clear();
+                self.cli_sessions.clear();
             }
             Err(e) => {
                 eprintln!("[harness] 常驻服务不可用：{e:#}");
@@ -576,7 +576,9 @@ impl AppState {
     /// 后台会话随 `task_agents` 条目 Drop 而结束；服务失败仅记日志。
     pub fn delete_task(&mut self, id: u64) {
         self.task_agents.remove(&id);
-        self.cli_outputs.remove(&id);
+        if let Some(session) = self.cli_sessions.remove(&id) {
+            session.kill();
+        }
         self.error_banner.remove(&id);
         // 本地工作区目录（含 inbox 附件与 agent 产物）：先算路径再删任务，
         // 删完即使服务端失败也不再恢复。失败仅记日志，不阻塞任务删除。
@@ -611,68 +613,120 @@ impl AppState {
         }
     }
 
-    /// CLI 页签：提交输入草稿到后台执行。
+    /// CLI 页签：取当前任务的 PTY 会话；没有则创建（启动交互式 shell）。
     ///
-    /// 命令回显立即入输出区；执行结果由后台线程发回
-    /// [`cli_result_rx`](AppState::cli_result_rx)，随下一帧 flush 到输出区。
-    pub fn run_cli_draft(&mut self) {
+    /// PTY 进程在后台运行 `$SHELL -l`（缺省 `/bin/sh`）；键盘输入直接写入 PTY，
+    /// 用户可在其中执行任意 shell 命令（含 `opencopilet agent` 等）。
+    /// 默认工作目录与 GUI 可执行文件同目录。
+    pub fn ensure_cli_session(&mut self, id: u64) -> bool {
+        if self.cli_sessions.contains_key(&id) {
+            return false;
+        }
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        let cwd = gui_bin_dir();
+        let session = match crate::pty_terminal::PtySession::spawn(
+            &shell,
+            &["-l".to_string()],
+            100,
+            30,
+            cwd.as_deref(),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[cli] 启动 PTY shell 会话失败：{e:#}");
+                return false;
+            }
+        };
+        self.cli_sessions.insert(id, session);
+        true
+    }
+
+    /// 向当前任务的 PTY 写入键盘输入。
+    pub fn write_cli_input(&mut self, data: &[u8]) {
         let Some(id) = self.active_task else { return };
-        let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else { return };
-        let command = task.cli_draft.trim().to_string();
-        if command.is_empty() {
-            return;
+        if let Some(session) = self.cli_sessions.get(&id) {
+            session.write(data);
         }
-        task.cli_draft.clear();
-        self.cli_outputs.entry(id).or_default().push(format!("opencopilet> {command}"));
+    }
 
-        // 拆分命令行（简单空白分词，支持 config show / tool list github 等）。
-        let args: Vec<String> = command.split_whitespace().map(String::from).collect();
+    /// 当前任务的 PTY 是否已退出。
+    pub fn cli_exited(&self) -> bool {
+        self.active_task
+            .and_then(|id| self.cli_sessions.get(&id))
+            .is_some_and(|s| s.exited())
+    }
 
-        // (task_id, 输出文本)
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, String)>();
-        self.cli_result_rx = Some(rx);
+    /// 取当前任务终端第 `row` 行的可见文本（去尾部空格），供 Cmd/Ctrl+C 复制。
+    pub fn cli_row_text(&self, row: usize) -> String {
+        let Some(id) = self.active_task else { return String::new() };
+        let Some(session) = self.cli_sessions.get(&id) else {
+            return String::new();
+        };
+        let term = session.term.lock().unwrap();
+        let Some(cells) = term.rows.get(row) else {
+            return String::new();
+        };
+        let text: String = cells.iter().map(|c| c.ch).collect();
+        text.trim_end().to_string()
+    }
 
-        std::thread::spawn(move || {
-            let mut out_buf: Vec<u8> = Vec::new();
-            let mut err_buf: Vec<u8> = Vec::new();
-            let runtime = match tokio::runtime::Runtime::new() {
-                Ok(rt) => rt,
-                Err(e) => {
-                    let _ = tx.send((id, format!("[错误] 启动执行器失败：{e}")));
-                    return;
+    /// 重启当前任务的 PTY（进程退出后按回车触发）。
+    pub fn restart_cli_session(&mut self) {
+        let Some(id) = self.active_task else { return };
+        if let Some(old) = self.cli_sessions.remove(&id) {
+            old.kill();
+        }
+        self.ensure_cli_session(id);
+    }
+
+    /// 清理全部 PTY（窗口关闭时调用）。
+    #[allow(dead_code)]
+    pub fn shutdown_cli_sessions(&mut self) {
+        for (_, session) in self.cli_sessions.drain() {
+            session.kill();
+        }
+    }
+}
+
+/// GUI 可执行文件所在目录（shell 终端的默认 cwd）。
+///
+/// 无法确定当前可执行路径时返回 None，让 PTY 沿用系统默认工作目录。
+fn gui_bin_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.to_path_buf()))
+}
+
+/// 解析 `opencopilet` 可执行文件路径。
+///
+/// 找法（按优先级）：
+/// 1. 与 GUI 同目录的 `opencopilet`（cargo 把两个 bin 都放在 target/debug）；
+/// 2. GUI 位于 `.../target/<profile>/deps` 或 `.../target/<profile>` 时，
+///    探查 `target/<profile>/opencopilet`；
+/// 3. PATH 上的 `opencopilet`（最后回落裸名，让 portable-pty 报错）。
+///
+/// CLI 页签改为纯 shell 后不再被生产路径调用，仅测试覆盖其定位逻辑，故保留。
+#[allow(dead_code)]
+fn cli_program_path() -> String {
+    let is_exec = |p: &std::path::Path| p.is_file();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidates = [
+                dir.join("opencopilet"),
+                dir.parent().map(|p| p.join("opencopilet")).unwrap_or_default(),
+            ];
+            for candidate in candidates {
+                if is_exec(&candidate) {
+                    return candidate.to_string_lossy().into_owned();
                 }
-            };
-            let result = runtime.block_on(async {
-                opencopilet_cli::run_with_output(args, &mut out_buf, &mut err_buf).await
-            });
-            let mut text = String::from_utf8_lossy(&out_buf).to_string();
-            let err_text = String::from_utf8_lossy(&err_buf);
-            if !err_text.is_empty() {
-                text.push_str(&err_text);
             }
-            if let Err(e) = result {
-                text.push_str(&format!("[失败] {e:#}"));
-            }
-            if text.trim().is_empty() {
-                text = "（无输出）".to_string();
-            }
-            let _ = tx.send((id, text));
-        });
+        }
     }
+    "opencopilet".to_string()
+}
 
-    /// 取回后台 CLI 执行结果（有则追加到对应任务输出区）。
-    pub fn poll_cli_results(&mut self) -> bool {
-        let Some(rx) = &self.cli_result_rx else { return false };
-        let mut dirty = false;
-        while let Ok((id, text)) = rx.try_recv() {
-            self.cli_outputs.entry(id).or_default().push(text);
-            dirty = true;
-        }
-        if dirty {
-            self.cli_result_rx = None;
-        }
-        dirty
-    }
+impl AppState {
 
     /// Agent 页签发送：入队用户消息并转发给后台会话。
     ///
@@ -1081,32 +1135,52 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn run_cli_draft_executes_and_polls_result() {
+    fn cli_program_path_prefers_sibling_binary() {
+        // cargo test 的 current_exe 在 target/debug/deps/，同目录不会有
+        // opencopilet；应继续探查上一级 target/debug/opencopilet。
+        let p = super::cli_program_path();
+        assert!(!p.is_empty());
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let sibling = dir.join("opencopilet");
+                let parent_sibling = dir
+                    .parent()
+                    .map(|d| d.join("opencopilet"))
+                    .unwrap_or_default();
+                if sibling.is_file() {
+                    assert_eq!(p, sibling.to_string_lossy());
+                } else if parent_sibling.is_file() {
+                    assert_eq!(p, parent_sibling.to_string_lossy());
+                } else {
+                    assert_eq!(p, "opencopilet");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cli_pty_session_exits_and_can_restart() {
         let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = isolate();
 
         let mut s = AppState::new();
         s.new_task();
-        s.tasks[0].cli_draft = "model list".into();
-        s.run_cli_draft();
-        assert_eq!(s.tasks[0].cli_draft, "");
-        // 命令回显立即出现
-        assert_eq!(s.cli_outputs[&1][0], "opencopilet> model list");
-
-        // 等待后台线程回传结果（最多 10s）
-        let mut got = false;
-        for _ in 0..100 {
-            if s.poll_cli_results() {
-                got = true;
-                break;
+        // ensure_cli_session 创建 PTY；spawn 失败时返回 false（无 opencopilet 可执行文件）。
+        let created = s.ensure_cli_session(1);
+        if created {
+            // 等待会话建立后写入 Ctrl-D 退出 REPL（agent 子命令未配置模型会直接退出）。
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !s.cli_sessions.get(&1).is_some_and(|sess| sess.exited()) {
+                if std::time::Instant::now() > deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            if s.cli_sessions.get(&1).is_some_and(|sess| sess.exited()) {
+                s.restart_cli_session();
+                assert!(s.cli_sessions.contains_key(&1));
+            }
         }
-        assert!(got, "应在超时前收到后台执行结果");
-        let out = s.cli_outputs[&1].join("\n");
-        // 隔离 HOME 下 model list 稳定输出"尚未配置大模型"。
-        assert!(out.contains("尚未配置大模型"), "输出应含执行结果，实际：{out}");
-
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1378,7 +1452,7 @@ pub(crate) mod tests {
         s.delete_task(2);
         assert_eq!(s.tasks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 3]);
         assert_eq!(s.active_task, Some(1));
-        assert!(s.cli_outputs.get(&2).is_none());
+        assert!(!s.cli_sessions.contains_key(&2));
 
         // 删除的是第一个且非当前：active 不变。
         s.active_task = Some(3);

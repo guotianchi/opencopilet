@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# OpenCopilet .pkg postinstall 脚本（仅安装模式）
+# 由 macOS Installer 在运行本 pkg 时以 root 调用。
+#
+# 卸载走 GUI/CLI（opencopilet uninstall），不在这里做，避免“双击即卸”误删。
+# 本脚本只负责：装 uv（如缺）→ 预装 GUI/系统 harness 的 Python 依赖 → 冒烟测试 → 写安装标记。
+
+set -euo pipefail
+
+APP_DEST="/Applications/OpenCopilet.app"
+CLI_BIN="/usr/local/bin/opencopilet"
+SHARE_DEST="/usr/local/share/opencopilet"
+IDENTIFIER="com.tianruan.opencopilet"
+UV_BIN="/usr/local/bin/uv"
+GUI_HARNESS="$APP_DEST/Contents/Resources/harness"
+SYSTEM_HARNESS="$SHARE_DEST/harness"
+MARKER="$SHARE_DEST/.installed"
+
+step() { printf "\n==> %s\n" "$*"; }
+info() { printf "    %s\n" "$*"; }
+die()  { printf "错误：%s\n" "$*" >&2; exit 1; }
+
+# 支持环境变量覆盖路径，便于测试（生产安装用默认值）
+APP_DEST="${OPENCOPILET_APP_DEST:-$APP_DEST}"
+SHARE_DEST="${OPENCOPILET_SHARE_DEST:-$SHARE_DEST}"
+CLI_BIN="${OPENCOPILET_CLI_BIN:-$CLI_BIN}"
+UV_BIN="${OPENCOPILET_UV_BIN:-$UV_BIN}"
+GUI_HARNESS="$APP_DEST/Contents/Resources/harness"
+SYSTEM_HARNESS="$SHARE_DEST/harness"
+MARKER="$SHARE_DEST/.installed"
+
+LOG="/var/log/opencopilet-install.log"
+if : >"$LOG" 2>/dev/null; then
+    exec >>"$LOG" 2>&1
+fi
+
+# 隔离 uv 缓存：postinstall 以 root 运行，若不设 UV_CACHE_DIR，uv 会把
+# 包缓存写到当前用户的 ~/.cache/uv（root 属主），之后用户账号跑 uv sync/run
+# 会因权限拒绝而失败（os error 13 / exit 2）。这里把 root 期缓存指到系统位置，
+# 并在收尾归还给普通用户，保证用户自己的缓存不被污染。
+UV_CACHE_DIR="${OPENCOPILET_UV_CACHE_DIR:-/usr/local/share/opencopilet/.uv-cache}"
+export UV_CACHE_DIR
+mkdir -p "$UV_CACHE_DIR"
+# 记下当前真实用户（Installer 常以 root 运行但保留原 $HOME），收尾 chown 用。
+REAL_USER="$(stat -f '%Su' "$HOME" 2>/dev/null || echo root)"
+
+############################################################
+# 安装模式
+############################################################
+step "OpenCopilet 安装中…"
+
+# 稳定执行 uv sync：失败时重试一次（网络抖动），并打印 venv 包数与体积便于排查。
+uv_sync() {
+    local dir="$1" label="$2"
+    if ! ( cd "$dir" && uv sync --frozen ); then
+        info "${label}：首次 uv sync 失败，重试一次…"
+        ( cd "$dir" && uv sync --frozen ) || return 1
+    fi
+    # 验证 venv 真的建出来了（避免“假成功”的空 venv）
+    if [ ! -x "$dir/.venv/bin/python" ]; then
+        info "${label}：uv sync 结束但未生成 .venv/bin/python——视为失败"
+        return 1
+    fi
+    local n venv
+    n=$(uv pip list --python "$dir/.venv/bin/python" 2>/dev/null | wc -l | tr -d ' ')
+    venv=$(du -sh "$dir/.venv" 2>/dev/null | awk '{print $1}')
+    if "$dir/.venv/bin/python" -c "import torch" >/dev/null 2>&1; then
+        info "${label}：依赖就绪（包数≈${n}，venv=${venv}，含 torch）"
+    else
+        info "${label}：依赖就绪但未检测到 torch（包数≈${n}，venv=${venv}）——torch 为 docling_ibm_models 必需依赖，缺失会致 OCR/文档解析不可用"
+    fi
+}
+
+# ---- 1. 确保 uv 可用 ----
+# installer 以 root 运行，$HOME 是 /var/root；uv 缺失时须装到系统级 /usr/local/bin，
+# 保证所有用户（含 GUI/CLI 运行环境）都能一致找到。
+step "检测 uv（Python 依赖管理器）"
+# astral 脚本的 UV_INSTALL_DIR=/usr/local 会把 uv 装到 /usr/local/uv（而非 /usr/local/bin/uv），
+# 并把 /usr/local 加进 PATH。这里统一处理：加 PATH、检查多个位置、必要时建软链到 /usr/local/bin。
+export PATH="/usr/local:$PATH"
+if command -v uv >/dev/null 2>&1; then
+    info "已安装：$(uv --version)"
+else
+    info "未安装，自动安装（astral 官方脚本，装到 /usr/local/uv）…"
+    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local sh || die "uv 自动安装失败"
+    export PATH="/usr/local:$PATH"
+    # 检查实际安装位置；找不到则尝试常见路径
+    if [ -x /usr/local/uv ]; then
+        UV_BIN=/usr/local/uv
+    elif [ -x /usr/local/bin/uv ]; then
+        UV_BIN=/usr/local/bin/uv
+    else
+        command -v uv >/dev/null 2>&1 && UV_BIN="$(command -v uv)" || die "uv 安装后仍不可用"
+    fi
+    # 保证 /usr/local/bin 下也有 uv（很多工具与脚本按 bin PATH 查找）
+    if [ "$UV_BIN" != "/usr/local/bin/uv" ] && [ -x "$UV_BIN" ]; then
+        ln -sf "$UV_BIN" /usr/local/bin/uv
+        ln -sf "$(dirname "$UV_BIN")/uvx" /usr/local/bin/uvx 2>/dev/null || true
+    fi
+    info "已安装：$("$UV_BIN" --version)"
+fi
+
+# ---- 2. 预装 Python 依赖（GUI 内置 harness）----
+if [ -d "$GUI_HARNESS" ]; then
+    step "预装 GUI harness 依赖"
+    uv_sync "$GUI_HARNESS" "GUI harness" || die "GUI harness 依赖安装失败：$GUI_HARNESS"
+else
+    info "跳过：$GUI_HARNESS 不存在"
+fi
+
+# ---- 3. 预装 Python 依赖（系统 harness）----
+if [ -d "$SYSTEM_HARNESS" ]; then
+    step "预装系统 harness 依赖"
+    uv_sync "$SYSTEM_HARNESS" "系统 harness" || die "系统 harness 依赖安装失败：$SYSTEM_HARNESS"
+else
+    info "跳过：$SYSTEM_HARNESS 不存在"
+fi
+
+# ---- 4. 冒烟测试 ----
+# opencopilet_harness 顶层 __init__ 不导入 torch/docling（在 docling_read.py 内懒加载），
+# 所以仅 import opencopilet_harness 无法发现依赖缺失；这里显式验证 torch 与 docling 存在。
+step "冒烟测试"
+if "$CLI_BIN" --version >/dev/null 2>&1; then
+    info "CLI  : opencopilet --version OK"
+else
+    die "CLI 冒烟测试失败"
+fi
+if [ -d "$SYSTEM_HARNESS" ] && ( cd "$SYSTEM_HARNESS" && uv run python -c "import opencopilet_harness; import torch; import docling" ) >/dev/null 2>&1; then
+    info "harness : 可导入 OK（含 torch、docling）"
+else
+    die "harness 依赖不完整：import 失败，请查看 $LOG"
+fi
+if [ -x "$APP_DEST/Contents/MacOS/opencopilet-gui" ]; then
+    info "GUI  : 二进制就绪"
+fi
+
+# ---- 收尾：把 root 期产生的 venv / uv 缓存 / uv 共享 python 归还给真实用户 ----
+# postinstall 以 root 运行，创建的 .venv、~/.cache/uv、~/.local/share/uv/python
+# 都是 root 属主，用户账号一跑 uv 就 Permission denied。这里统一 chown 给真实用户，
+# 否则 GUI/CLI 首次运行时 uv sync/uv run 会失败（os error 13 / exit 2）。
+if [ "$REAL_USER" != "root" ] && [ -n "$REAL_USER" ]; then
+    for p in \
+        "$GUI_HARNESS/.venv" \
+        "$SYSTEM_HARNESS/.venv" \
+        "$UV_CACHE_DIR" \
+        "$HOME/.cache/uv" \
+        "$HOME/.local/share/uv/python"; do
+        if [ -e "$p" ]; then
+            if chown -R "$REAL_USER":"$(id -gn "$REAL_USER" 2>/dev/null || echo staff)" "$p" 2>/dev/null; then
+                info "已 chown $p → $REAL_USER"
+            else
+                info "chown 跳过：$p"
+            fi
+        fi
+    done
+fi
+
+# 创建已安装标记（标记已安装，供 GUI/CLI 判断；不会被打包进 payload）
+mkdir -p "$SHARE_DEST"
+: >"$MARKER"
+info "已写入安装标记：$MARKER"
+
+step "完成"
+echo "OpenCopilet 已安装：GUI /Applications/OpenCopilet.app，CLI /usr/local/bin/opencopilet，harness /usr/local/share/opencopilet"
+echo "启动：双击 /Applications/OpenCopilet.app，或在终端运行 opencopilet"
+echo "卸载：运行 opencopilet uninstall（删除所有安装文件与收据，保留用户数据）"

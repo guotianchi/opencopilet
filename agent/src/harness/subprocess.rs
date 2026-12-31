@@ -10,10 +10,25 @@ use anyhow::{Context, Result};
 
 use super::protocol::{parse_event_line, ChatRequest, HarnessEvent};
 
-/// harness/ 目录的定位：优先环境变量，否则假定与 agent crate 同级（仓库根/harness）。
+/// harness/ 目录的定位，按优先级：
+/// 1. 环境变量 `OPENCOPILET_HARNESS_DIR`（安装/系统显式指定）；
+/// 2. 打包进 `.app` 的 `Contents/Resources/harness`（GUI 双击运行场景）；
+/// 3. 源码仓库里与 agent crate 同级（仓库根/harness）。
 pub fn harness_dir() -> std::path::PathBuf {
     if let Ok(dir) = std::env::var("OPENCOPILET_HARNESS_DIR") {
         return std::path::PathBuf::from(dir);
+    }
+    // 当前可执行文件位于 `<X>.app/Contents/MacOS/opencopilet-gui` 时，
+    // harness 随 .app 打包在 `Contents/Resources/harness`。
+    if let Ok(exe) = std::env::current_exe() {
+        if let (Some(bin_dir), Some(contents_dir)) = (exe.parent(), exe.parent().and_then(|d| d.parent())) {
+            if bin_dir.ends_with("Contents/MacOS") && contents_dir.ends_with("Contents") {
+                let resources_harness = contents_dir.join("Resources").join("harness");
+                if resources_harness.is_dir() {
+                    return resources_harness;
+                }
+            }
+        }
     }
     // env!("CARGO_MANIFEST_DIR") = <repo>/agent；harness 与其同级。
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -29,19 +44,17 @@ pub fn ensure_venv(dir: &std::path::Path) -> Result<()> {
     if dir.join(".venv").exists() {
         return Ok(());
     }
-    let has_uv = Command::new("uv")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok();
-    if !has_uv {
+    // GUI 从 Finder 双击启动时 PATH 往往不含 /usr/local/bin，故对 uv 的查找
+    // 除 PATH 外还回退到 postinstall 安装的绝对位置：/usr/local/bin/uv、/usr/local/uv。
+    let uv = find_uv();
+    if uv.is_none() {
         anyhow::bail!(
             "未检测到 uv（Python 依赖管理器）。请先安装：curl -LsSf https://astral.sh/uv/install.sh | sh，然后在 {} 目录执行 uv sync",
             dir.display()
         );
     }
-    let status = Command::new("uv")
+    let uv = uv.unwrap();
+    let status = Command::new(&uv)
         .args(["sync", "--frozen"])
         .current_dir(dir)
         .stdout(Stdio::null())
@@ -57,6 +70,26 @@ pub fn ensure_venv(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// 定位 uv：优先 PATH 里的 `uv`，再回退 postinstall 安装的系统路径。
+pub fn find_uv() -> Option<std::path::PathBuf> {
+    let in_path = Command::new("uv")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if in_path {
+        return Some("uv".into());
+    }
+    for candidate in ["/usr/local/bin/uv", "/usr/local/uv"] {
+        if std::path::Path::new(candidate).is_file() {
+            return Some(candidate.into());
+        }
+    }
+    None
+}
+
 /// 子进程宿主。
 pub struct HarnessSubprocess {
     pub(crate) child: Child,
@@ -69,7 +102,8 @@ impl HarnessSubprocess {
     pub fn spawn() -> Result<Self> {
         let dir = harness_dir();
         ensure_venv(&dir)?;
-        let mut child = Command::new("uv")
+        let uv = find_uv().with_context(|| "未检测到 uv")?;
+        let mut child = Command::new(&uv)
             .args(["run", "python", "-m", "opencopilet_harness"])
             .current_dir(&dir)
             .stdin(Stdio::piped())

@@ -67,18 +67,189 @@ async fn dispatch(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result 
         Command::Model { action } => handle_model(action, out),
         Command::Mcp { action } => handle_mcp(action, out),
         Command::Tool { action } => handle_tool(ToolArgs { action }, out).await,
-        Command::Agent { prompt, model } => {
+        Command::Agent { prompt, model, mode } => {
             handle_agent(
                 AgentArgs {
                     prompt,
                     model,
+                    mode,
                 },
                 out,
                 err,
             )
             .await
         }
+        Command::Shell => handle_shell(out, err),
+        Command::Mode { value } => handle_mode(value, out),
+        Command::Uninstall => handle_uninstall(out),
     }
+}
+
+/// 卸载 OpenCopilet：以 sudo 删除 .pkg 安装的 GUI/CLI/harness/uv 及 pkg 收据。
+///
+/// 保留用户数据 `~/.config/opencopilet`。若用户非 root，会提示输入管理员密码。
+/// 关键：sudo 需要终端 TTY 才能弹出密码提示，因此这里用继承 stdio 的子进程
+/// （而非 .output() 捕获管道），否则 sudo 因无 TTY 静默失败，卸载会"假成功"。
+fn handle_uninstall(out: &mut dyn Write) -> Result {
+    let targets = [
+        "/Applications/OpenCopilet.app",
+        "/usr/local/bin/opencopilet",
+        "/usr/local/bin/uv",
+        "/usr/local/bin/uvx",
+        "/usr/local/uv",
+        "/usr/local/uvx",
+        "/usr/local/env",
+        "/usr/local/env.fish",
+        "/usr/local/share/opencopilet",
+    ];
+    // 非 root 时通过 sudo 提权（会提示输入管理员密码）。
+    // 用绝对路径 /usr/bin/id：osascript `with administrator privileges` 的受限环境 PATH
+    // 常不含 id；若用裸 `id`，.output() 会失败 → is_root 误判 false → 走 sudo，而 sudo
+    // 在无 TTY 的 osascript 环境会卡住等密码，卸载永远不完成。用绝对路径确保正确识别 root。
+    let is_root = std::process::Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim() == "0")
+        .unwrap_or(false);
+    writeln!(out, "卸载 OpenCopilet（删除安装文件与 pkg 收据，保留 ~/.config/opencopilet）")?;
+    let _ = out.flush();
+    let mut failed = 0;
+    // 执行 `sudo <bin> <args...>`（非 root）或 `<bin> <args...>`（root）。
+    // 继承 stdio：sudo 才能拿到终端 TTY 弹密码提示；用绝对路径 /bin/rm、/usr/sbin/pkgutil
+    // 绕开环境里可能的 safe-delete 等 rm 包装。失败记录不中断，避免"假成功"。
+    for path in targets {
+        let st = if is_root {
+            std::process::Command::new("/bin/rm").args(["-rf", path]).status()
+        } else {
+            std::process::Command::new("sudo").arg("/bin/rm").args(["-rf", path]).status()
+        };
+        match st {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                writeln!(out, "  删除失败 {path}（rm exit {status}）")?;
+                failed += 1;
+            }
+            Err(e) => {
+                writeln!(out, "  无法执行 rm 删除 {path}：{e}")?;
+                failed += 1;
+            }
+        }
+    }
+    // 移除 pkg 收据（若通过 .pkg 安装过）；用绝对路径绕开环境里可能的 safe-delete 包装。
+    let forget = if is_root {
+        std::process::Command::new("/usr/sbin/pkgutil").arg("--forget").arg("com.tianruan.opencopilet").status()
+    } else {
+        std::process::Command::new("sudo").arg("/usr/sbin/pkgutil").arg("--forget").arg("com.tianruan.opencopilet").status()
+    };
+    match forget {
+        Ok(status) if status.success() => {
+            writeln!(out, "已移除 pkg 收据 com.tianruan.opencopilet")?;
+        }
+        Ok(status) => {
+            writeln!(out, "  移除收据失败（pkgutil exit {status}）")?;
+            failed += 1;
+        }
+        Err(e) => {
+            writeln!(out, "  无法执行 pkgutil：{e}")?;
+            failed += 1;
+        }
+    }
+    if failed == 0 {
+        writeln!(out, "完成：OpenCopilet 已卸载。")?;
+        writeln!(out, "保留的用户数据：~/.config/opencopilet（如需一并删除：rm -rf ~/.config/opencopilet）")?;
+    } else {
+        writeln!(out, "卸载未完成：{failed} 项删除失败，请检查上述输出后重试。")?;
+    }
+    Ok(())
+}
+
+/// 执行模式名称的合法值（CLI 侧）。
+const MODE_IDS: [&str; 3] = ["fast", "auto", "extreme"];
+
+/// 设置默认执行模式（写入 config.toml 的 `execution_mode`）。
+///
+/// - 无参数：显示当前默认模式（未设置则视为 auto）。
+/// - 带参数：校验合法值（fast/auto/extreme），写入并保存；非法值报错且不写盘。
+fn handle_mode(value: Option<String>, out: &mut dyn Write) -> Result {
+    let path = config::config_path().context("读取配置路径失败")?;
+    handle_mode_at(&path, value, out)
+}
+
+/// `handle_mode` 的核心（可传入配置路径，便于测试）。
+fn handle_mode_at(path: &std::path::Path, value: Option<String>, out: &mut dyn Write) -> Result {
+    let mut cfg = config::load_from(path).context("加载配置失败")?;
+    match value {
+        None => {
+            let cur = normalize_mode(cfg.execution_mode.as_deref().unwrap_or("auto"));
+            writeln!(out, "当前默认执行模式：{}（{}）", cur, mode_label(&cur))?;
+            writeln!(out, "用法：opencopilet mode <fast|auto|extreme>（极速 / 自动 / 极致）")?;
+            Ok(())
+        }
+        Some(requested) => {
+            let trimmed = requested.trim().to_ascii_lowercase();
+            if !MODE_IDS.contains(&trimmed.as_str()) {
+                anyhow::bail!(
+                    "未知执行模式 '{requested}'，可用：fast（极速）/ auto（自动）/ extreme（极致）"
+                );
+            }
+            cfg.execution_mode = Some(trimmed.clone());
+            config::save_to(path, &cfg).context("保存配置失败")?;
+            writeln!(
+                out,
+                "已设置默认执行模式：{}（{}）（agent 未传 --mode 时生效）",
+                trimmed,
+                mode_label(&trimmed)
+            )?;
+            Ok(())
+        }
+    }
+}
+
+/// 执行模式（CLI 侧显示名与语义）。
+///
+/// 语义复用 harness 现有 `execution_mode`：`fast` 跳过路由直入 react_direct，
+/// `auto` 由 router 判定，`extreme` 跳过路由直入 planner。
+const EXECUTION_MODES: [(&str, &str); 3] = [
+    ("fast", "极速"),
+    ("auto", "自动"),
+    ("extreme", "极致"),
+];
+
+/// 归一化执行模式：非法值回落 `auto`。
+fn normalize_mode(mode: &str) -> String {
+    let trimmed = mode.trim().to_ascii_lowercase();
+    if EXECUTION_MODES.iter().any(|(id, _)| *id == trimmed) {
+        trimmed
+    } else {
+        "auto".to_string()
+    }
+}
+
+/// 执行模式显示名（未知值视为 auto）。
+fn mode_label(mode: &str) -> &'static str {
+    EXECUTION_MODES
+        .iter()
+        .find(|(id, _)| *id == mode)
+        .map(|(_, label)| *label)
+        .unwrap_or("自动")
+}
+
+/// 解析 `:model` 命令的请求模型名：命中配置返回 Some(新 ModelSpec)，未命中 None。
+///
+/// 纯函数（不打印），供 REPL 分支与单测复用。
+fn resolve_model_switch(
+    cfg: &config::Config,
+    requested: &str,
+) -> Option<opencopilet_agent::harness::ModelSpec> {
+    cfg.model_by_name(requested.trim()).map(|m| {
+        opencopilet_agent::harness::ModelSpec {
+            name: m.name.clone(),
+            base_url: m.base_url.clone(),
+            api_key: m.api_key.clone(),
+        }
+    })
 }
 
 #[derive(Debug, Subcommand)]
@@ -105,7 +276,19 @@ enum Command {
         /// 使用的模型名（缺省取默认模型）
         #[arg(long)]
         model: Option<String>,
+        /// 执行模式：fast（极速）/ auto（自动）/ extreme（极致）；缺省 auto
+        #[arg(long)]
+        mode: Option<String>,
     },
+    /// 进入交互 shell（缺省 $SHELL -l）
+    Shell,
+    /// 查看或设置默认 Agent 执行模式（极速 / 自动 / 极致）
+    Mode {
+        /// fast（极速）/ auto（自动）/ extreme（极致）；省略则显示当前默认
+        value: Option<String>,
+    },
+    /// 卸载 OpenCopilet：删除安装文件与 pkg 收据（保留用户数据）
+    Uninstall,
 }
 
 /// 模型管理：add / remove / use / list。
@@ -190,6 +373,8 @@ struct AgentArgs {
     /// 使用的模型名（缺省取默认模型）
     #[arg(long)]
     model: Option<String>,
+    /// 执行模式：fast（极速）/ auto（自动）/ extreme（极致）；缺省 auto
+    mode: Option<String>,
 }
 
 /// agent：经 Python Deep Agents Harness 执行（单次或 REPL）。
@@ -225,7 +410,7 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
         "尚未配置 model，请先运行 opencopilet model add <name> --base-url <url> --api-key <key>"
     );
 
-    let model_spec = opencopilet_agent::harness::ModelSpec {
+    let mut model_spec = opencopilet_agent::harness::ModelSpec {
         name: model.name,
         base_url: model.base_url,
         api_key: model.api_key,
@@ -249,6 +434,12 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
 
     let mut sub = opencopilet_agent::harness::HarnessSubprocess::spawn()?;
     let mut history: Vec<opencopilet_agent::harness::ChatMessage> = Vec::new();
+    let mut mode = normalize_mode(
+        args.mode
+            .as_deref()
+            .or(cfg.execution_mode.as_deref())
+            .unwrap_or("auto"),
+    );
 
     match args.prompt {
         Some(prompt) => {
@@ -263,13 +454,20 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
                 &workspace_root.to_string_lossy(),
                 &mcp_specs,
                 &dangerous,
+                &mode,
                 out,
                 err,
             )?;
         }
         // REPL：历史在 Rust 侧内存维护，每轮全量回放。
         None => {
-            writeln!(out, "进入交互模式，输入 :quit / :exit / :q 退出，Ctrl-D 结束。")?;
+            writeln!(
+                out,
+                "进入交互模式（执行模式：{} {}；模型：{}），输入 :mode <fast|auto|extreme> 切换模式，:model <name> 切换模型，:shell 进入 shell，:quit / :exit / :q 退出，Ctrl-D 结束。",
+                mode,
+                mode_label(&mode),
+                model_spec.name
+            )?;
             let _ = out.flush();
             loop {
                 print!("> ");
@@ -290,6 +488,73 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
                 if matches!(input, ":quit" | ":exit" | ":q") {
                     break;
                 }
+                if input == ":mode" {
+                    writeln!(
+                        out,
+                        "当前执行模式：{}（{}）。用法：:mode <fast|auto|extreme>",
+                        mode,
+                        mode_label(&mode)
+                    )?;
+                    continue;
+                }
+                if let Some(rest) = input.strip_prefix(":mode ") {
+                    let requested = rest.trim();
+                    let normalized = normalize_mode(requested);
+                    if !EXECUTION_MODES.iter().any(|(id, _)| *id == requested.to_ascii_lowercase()) {
+                        writeln!(
+                            out,
+                            "未知执行模式 '{}'，已回落 auto。可用：fast / auto / extreme",
+                            requested
+                        )?;
+                    }
+                    mode = normalized;
+                    writeln!(out, "已切换执行模式：{}（{}）", mode, mode_label(&mode))?;
+                    continue;
+                }
+                if input == ":shell" {
+                    handle_shell(out, err)?;
+                    continue;
+                }
+                if input == ":model" {
+                    let available: Vec<&str> =
+                        cfg.models.iter().map(|m| m.name.as_str()).collect();
+                    writeln!(
+                        out,
+                        "当前模型：{}。用法：:model <name>。可用：{}",
+                        model_spec.name,
+                        if available.is_empty() {
+                            "（尚未配置任何模型）".to_string()
+                        } else {
+                            available.join(", ")
+                        }
+                    )?;
+                    continue;
+                }
+                if let Some(rest) = input.strip_prefix(":model ") {
+                    let requested = rest.trim();
+                    match resolve_model_switch(&cfg, requested) {
+                        Some(new_spec) => {
+                            model_spec = new_spec;
+                            writeln!(out, "已切换模型：{}", model_spec.name)?;
+                        }
+                        None => {
+                            let available: Vec<&str> =
+                                cfg.models.iter().map(|m| m.name.as_str()).collect();
+                            writeln!(
+                                out,
+                                "未找到模型 '{}'，当前仍为 {}。可用：{}",
+                                requested,
+                                model_spec.name,
+                                if available.is_empty() {
+                                    "（尚未配置任何模型）".to_string()
+                                } else {
+                                    available.join(", ")
+                                }
+                            )?;
+                        }
+                    }
+                    continue;
+                }
 
                 history.push(opencopilet_agent::harness::ChatMessage {
                     role: "user".into(),
@@ -302,6 +567,7 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
                     &workspace_root.to_string_lossy(),
                     &mcp_specs,
                     &dangerous,
+                    &mode,
                     out,
                     err,
                 );
@@ -320,7 +586,20 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
     Ok(())
 }
 
-/// 发一次 chat 请求并消费事件流直到终态；返回最终回答。
+/// 进入交互 shell：启动 `$SHELL -l`（缺省 `/bin/sh`），继承终端 IO。
+fn handle_shell(out: &mut dyn Write, _err: &mut dyn Write) -> Result {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    writeln!(out, "进入 shell（{}），输入 exit 返回。", shell)?;
+    let _ = out.flush();
+    let status = std::process::Command::new(&shell)
+        .arg("-l")
+        .status()
+        .with_context(|| format!("启动 shell 失败：{shell}"))?;
+    if !status.success() {
+        writeln!(out, "shell 退出码：{:?}", status.code())?;
+    }
+    Ok(())
+}
 ///
 /// token 逐段写 `out`；todos/工具/子 agent 打灰色过程行到 `err`；
 /// confirm_request 终端 y/N 回传；error 事件转 Err。
@@ -331,6 +610,7 @@ fn harness_chat(
     workspace_root: &str,
     mcp_servers: &[opencopilet_agent::harness::McpServerSpec],
     dangerous: &[String],
+    execution_mode: &str,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> anyhow::Result<String> {
@@ -344,7 +624,8 @@ fn harness_chat(
         Default::default(),
         None,
         Vec::new(),
-    );
+    )
+    .with_execution_mode(execution_mode);
     sub.send(&req)?;
     let timeout = Duration::from_secs(req.stop.timeout_sec);
     let deadline = std::time::Instant::now() + timeout;
@@ -694,5 +975,140 @@ mod tests {
         assert_eq!(mask(""), "<未设置>");
         assert_eq!(mask("abc"), "****");
         assert_eq!(mask("abcdefgh"), "a****h");
+    }
+
+    #[test]
+    fn mode_normalize_and_labels() {
+        assert_eq!(normalize_mode("fast"), "fast");
+        assert_eq!(normalize_mode("EXTREME"), "extreme");
+        assert_eq!(normalize_mode("bogus"), "auto");
+        assert_eq!(normalize_mode(""), "auto");
+        assert_eq!(mode_label("fast"), "极速");
+        assert_eq!(mode_label("auto"), "自动");
+        assert_eq!(mode_label("extreme"), "极致");
+        assert_eq!(mode_label("nope"), "自动");
+    }
+
+    #[test]
+    fn model_switch_resolves_hit_and_miss() {
+        let mut cfg = config::Config::default();
+        cfg.models.push(config::ModelConfig {
+            name: "m1".into(),
+            base_url: "http://a".into(),
+            api_key: "k1".into(),
+        });
+        cfg.models.push(config::ModelConfig {
+            name: "m2".into(),
+            base_url: "http://b".into(),
+            api_key: "k2".into(),
+        });
+        let hit = resolve_model_switch(&cfg, "m2").expect("应命中 m2");
+        assert_eq!(hit.name, "m2");
+        assert_eq!(hit.base_url, "http://b");
+        assert!(resolve_model_switch(&cfg, "nope").is_none());
+    }
+
+    #[test]
+    fn agent_accepts_mode_flag() {
+        let cli = Cli::try_parse_from(["opencopilet", "agent", "--mode", "fast"])
+            .expect("agent --mode 应能解析");
+        match cli.command {
+            Command::Agent { mode, .. } => assert_eq!(mode.as_deref(), Some("fast")),
+            _ => panic!("应解析为 Agent 子命令"),
+        }
+    }
+
+    #[test]
+    fn chat_request_carries_execution_mode() {
+        let req = opencopilet_agent::harness::ChatRequest::chat(
+            "req-1",
+            opencopilet_agent::harness::ModelSpec {
+                name: "m".into(),
+                base_url: "http://x".into(),
+                api_key: "k".into(),
+            },
+            Vec::new(),
+            "/tmp",
+            Vec::new(),
+            Vec::new(),
+            Default::default(),
+            None,
+            Vec::new(),
+        )
+        .with_execution_mode("extreme");
+        let v: serde_json::Value = serde_json::from_str(&req.to_line().unwrap()).unwrap();
+        assert_eq!(v["execution_mode"], "extreme");
+    }
+
+    #[test]
+    fn shell_subcommand_parses() {
+        let cli = Cli::try_parse_from(["opencopilet", "shell"]).expect("shell 子命令应存在");
+        assert!(matches!(cli.command, Command::Shell));
+    }
+
+    #[test]
+    fn uninstall_subcommand_parses() {
+        let cli = Cli::try_parse_from(["opencopilet", "uninstall"])
+            .expect("uninstall 子命令应存在");
+        assert!(matches!(cli.command, Command::Uninstall));
+    }
+
+    #[test]
+    fn mode_subcommand_parses_optional_value() {
+        let cli = Cli::try_parse_from(["opencopilet", "mode"]).expect("mode 子命令应存在");
+        assert!(matches!(cli.command, Command::Mode { value: None }));
+
+        let cli = Cli::try_parse_from(["opencopilet", "mode", "fast"]).expect("mode fast 应能解析");
+        match cli.command {
+            Command::Mode { value } => assert_eq!(value.as_deref(), Some("fast")),
+            _ => panic!("应解析为 Mode 子命令"),
+        }
+    }
+
+    #[test]
+    fn mode_rejects_invalid_value() {
+        assert!(MODE_IDS.contains(&"fast"));
+        assert!(MODE_IDS.contains(&"auto"));
+        assert!(MODE_IDS.contains(&"extreme"));
+        assert!(!MODE_IDS.contains(&"bogus"));
+    }
+
+    #[test]
+    fn handle_mode_at_shows_default_and_persists_valid_value() {
+        let dir = std::env::temp_dir().join(format!(
+            "opencopilet-cli-mode-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        // 初始未设置：显示默认 auto。
+        let mut out: Vec<u8> = Vec::new();
+        handle_mode_at(&path, None, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("当前默认执行模式：auto（自动）"), "{text}");
+
+        // 设置 extreme：写入并回显。
+        let mut out: Vec<u8> = Vec::new();
+        handle_mode_at(&path, Some("extreme".into()), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("已设置默认执行模式：extreme（极致）"), "{text}");
+
+        // 再读：应读到 extreme。
+        let mut out: Vec<u8> = Vec::new();
+        handle_mode_at(&path, None, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("当前默认执行模式：extreme（极致）"), "{text}");
+
+        // 非法值：报错且不改文件。
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut out: Vec<u8> = Vec::new();
+        let result = handle_mode_at(&path, Some("bogus".into()), &mut out);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

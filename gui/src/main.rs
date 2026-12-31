@@ -6,6 +6,7 @@
 mod agent_session;
 mod app_state;
 mod cli_tab;
+mod pty_terminal;
 mod settings_window;
 
 use app_state::{
@@ -20,14 +21,50 @@ use gpui_component::input::{Input, InputContent, InputEvent, InputState, Textare
 use gpui_component::{Theme, ThemeMode};
 use gpui_platform::application;
 
+/// 隐藏主窗口：调用 NSWindow `orderOut:` 让窗口从屏幕与最小化列表消失，
+/// 进程继续运行，点 Dock/任务栏图标时由 `on_reopen` 重新显示。
+/// 非 macOS 或取不到原生句柄时降级为 gpui 的 minimize_window。
+fn hide_main_window(window: &Window) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSView;
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        // gpui 的 AppKit 句柄指向 NSView，需经 [view window] 取到 NSWindow。
+        if let Ok(handle) = <Window as HasWindowHandle>::window_handle(window) {
+            if let RawWindowHandle::AppKit(appkit) = handle.as_raw() {
+                let view = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+                if let Some(ns_window) = view.window() {
+                    ns_window.orderOut(None);
+                    return;
+                }
+            }
+        }
+    }
+    window.minimize_window();
+}
+
 fn main() {
     // 注册 Lucide 图标资产源：Icon 按路径加载 icons/*.svg，不注册则画空白。
-    application()
+    // macOS 默认 QuitMode::Explicit：关闭最后一个窗口后进程仍存活，Dock 图标与运行点
+    // 一直在。隐藏模式下关闭按钮被拦截（窗口从屏幕与最小化列表消失）；关闭模式下
+    // 最后一个窗口关闭即退出应用。
+    let app = application()
         .with_assets(gpui_kit_assets::Assets)
-        .run(|cx: &mut App| {
+        .with_quit_mode(gpui::QuitMode::LastWindowClosed);
+    // 隐藏窗口模式下点 Dock 图标：makeKeyAndOrderFront 重新显示并激活主窗口，
+    // 避免「进程还在但点图标打不开窗口」。
+    app.on_reopen(|cx| {
+        cx.activate(true);
+        for handle in cx.windows() {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
+    });
+    app.run(|cx: &mut App| {
         // 组件库初始化：主题 / 输入引擎键位 / 弹层宿主。
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -44,6 +81,24 @@ fn main() {
         };
         cx.open_window(options, |window, cx| {
             cx.activate(true);
+            // 拦截主窗口左上角关闭按钮：默认隐藏窗口（从屏幕消失、进程保留），
+            // 配置 close_button_action = "close" 时才真正关闭；配合
+            // QuitMode::LastWindowClosed，最后一个窗口关闭即退出应用。
+            window.on_window_should_close(cx, |window, _cx| {
+                let hides = opencopilet_common::config::load()
+                    .map(|cfg| {
+                        opencopilet_common::config::close_button_hides_window(
+                            cfg.close_button_action.as_deref(),
+                        )
+                    })
+                    .unwrap_or(true);
+                if hides {
+                    hide_main_window(window);
+                    false
+                } else {
+                    true
+                }
+            });
             // 打开历史数据库并恢复上次的任务与对话；失败降级为内存运行。
             let state = cx.new(|_| AppState::open_with_history());
             // 输入框状态（gpui-component）：macOS 打字走 IME 管线，
@@ -53,7 +108,7 @@ fn main() {
                     .submit_on_enter(true)
                     .placeholder("输入自然语言，Shift+回车换行，回车发送…")
             });
-            let cli_input = cx.new(|cx| InputState::new(window, cx).placeholder("opencopilet>"));
+            let cli_input = cx.new(|cx| InputState::new(window, cx).placeholder("shell>"));
             let view = cx.new(|cx| MainWindow::new(state, agent_input, cli_input, window, cx));
             // Root 提供弹层宿主与 Tab 焦点导航，组件库要求的窗口根。
             cx.new(|cx| gpui_component::Root::new(view, window, cx))
@@ -62,13 +117,30 @@ fn main() {
     });
 }
 
+/// 计算 CLI 捕获框内容 `prev -> value` 相对 PTY 的输入增量。
+///
+/// 公共前缀之后的差异：多出来的字符按字节追加；被删掉的字符每个补一个
+/// DEL（0x7f）。这样回退/重输都是同一路径，不会重发整行或漏发。
+fn pty_input_delta(prev: &str, value: &str) -> Vec<u8> {
+    let common = prev
+        .chars()
+        .zip(value.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let removed = prev.chars().count().saturating_sub(common);
+    let added: String = value.chars().skip(common).collect();
+    let mut bytes = vec![0x7f; removed];
+    bytes.extend_from_slice(added.as_bytes());
+    bytes
+}
+
 /// 轮询后台结果；有变化时请求重绘。
 ///
 /// 由定时任务在「非渲染」路径调用：Render 内调用 `cx.notify()` 不会可靠地
 /// 调度下一帧（gpui 把 notify 当 effect 处理并在 draw 结束时清空 effect 队列），
 /// 一旦 running 变 false 动画帧源停止，消息已进 AppState 但界面仍停在旧帧。
 fn flush_edits(this: &mut MainWindow, window: &mut Window, cx: &mut Context<MainWindow>) {
-    let dirty = this.state.update(cx, |s, _cx| s.poll_cli_results() || s.poll_agent());
+    let dirty = this.state.update(cx, |s, _cx| s.poll_agent());
     if dirty {
         window.refresh();
         cx.notify();
@@ -128,6 +200,10 @@ struct MainWindow {
     agent_last_tail_len: usize,
     /// 上次渲染的输出行数（增长时触发滚动）。
     cli_last_len: usize,
+    /// CLI 捕获框已同步到 PTY 的文本（用于计算增量：新增字节 / 退格 DEL）。
+    cli_last_input: String,
+    /// CLI 页签当前选中的终端行（点击选中，Cmd/Ctrl+C 复制该行；None = 未选中）。
+    cli_selected_row: Option<usize>,
 }
 
 impl MainWindow {
@@ -150,7 +226,7 @@ impl MainWindow {
         .detach();
         cx.subscribe_in(&cli_input, window, |this, _, event: &InputEvent, window, cx| {
             match event {
-                InputEvent::Change => this.sync_cli_draft(cx),
+                InputEvent::Change => this.sync_cli_draft(window, cx),
                 InputEvent::PressEnter { .. } => this.submit_cli(window, cx),
                 _ => {}
             }
@@ -211,6 +287,8 @@ impl MainWindow {
             agent_last_len: 0,
             agent_last_tail_len: 0,
             cli_last_len: 0,
+            cli_last_input: String::new(),
+            cli_selected_row: None,
         }
     }
 
@@ -228,18 +306,24 @@ impl MainWindow {
         });
     }
 
-    /// 把 CLI 输入框当前值写回活动任务的 cli_draft。
-    fn sync_cli_draft(&mut self, cx: &mut Context<Self>) {
+    /// CLI 输入框变化：把相对于已发送内容的增量写进当前任务的 PTY。
+    ///
+    /// 捕获框是窗口级单例的 IME/文本入口，内容不立即清空：新文本写入 PTY
+    /// 后同时记下来；随后用户按退格时框内值缩短，这里比对差值补发 `0x7f`，
+    /// 再同步记录。这样「输入—退格—重输」和直接键入走同一条增量路径，
+    /// 不会重复发送或漏发。回车时先补发未同步的增量再发送 `\r`。
+    fn sync_cli_draft(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let value = self.cli_input.read(cx).value().to_string();
-        self.state.update(cx, |s, _cx| {
-            if let Some(task) = s
-                .tasks
-                .iter_mut()
-                .find(|t| Some(t.id) == s.active_task)
-            {
-                task.cli_draft = value;
-            }
-        });
+        let prev = self.cli_last_input.clone();
+        if value == prev {
+            return;
+        }
+        let bytes = pty_input_delta(&prev, &value);
+        if !bytes.is_empty() {
+            self.state.update(cx, |s, _cx| s.write_cli_input(&bytes));
+        }
+        self.cli_last_input = value;
+        cx.notify();
     }
 
     /// 切换活动任务：先把输入框当前值存回旧任务草稿，再切换并把新任务
@@ -251,10 +335,59 @@ impl MainWindow {
             return;
         }
         self.sync_agent_draft(cx);
-        self.sync_cli_draft(cx);
         self.state.update(cx, |s, _cx| s.select_task(id));
         self.load_active_drafts(window, cx);
         cx.notify();
+    }
+
+    /// 终端键盘按键转发：方向键 / Tab / Esc / Ctrl-C 等特殊键写 PTY 字节。
+    ///
+    /// `backspace` / `delete` 不在这里处理：交给输入框自身编辑（退格会改变
+    /// 捕获框的 value，`sync_cli_draft` 比对差值后补发 DEL），避免同一删除
+    /// 被发两遍（PTY 一次 + 输入框一次）导致文本错乱。
+    fn handle_cli_key(&mut self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let ctrl = ev.keystroke.modifiers.control;
+        // mac 上 Cmd、其他平台 Ctrl（Cmd/Ctrl+C 复制选中行）。
+        // Ctrl+C 仍优先保留为 SIGINT 中断信号，不参与复制。
+        let secondary = ev.keystroke.modifiers.secondary(cx);
+        let bytes: Vec<u8> = match key {
+            "escape" => b"\x1b".to_vec(),
+            "tab" => b"\t".to_vec(),
+            "up" => b"\x1b[A".to_vec(),
+            "down" => b"\x1b[B".to_vec(),
+            "right" => b"\x1b[C".to_vec(),
+            "left" => b"\x1b[D".to_vec(),
+            "home" => b"\x1b[H".to_vec(),
+            "end" => b"\x1b[F".to_vec(),
+            "pageup" => b"\x1b[5~".to_vec(),
+            "pagedown" => b"\x1b[6~".to_vec(),
+            "c" if ctrl => vec![0x03],
+            "d" if ctrl => vec![0x04],
+            "l" if ctrl => vec![0x0c],
+            "c" if secondary => {
+                self.copy_selected_cli_row(cx);
+                return;
+            }
+            _ => {
+                let _ = window;
+                let _ = cx;
+                return;
+            }
+        };
+        self.state.update(cx, |s, _cx| s.write_cli_input(&bytes));
+        cx.notify();
+    }
+
+    /// 把 CLI 页签当前选中的终端行写入系统剪贴板（Cmd/Ctrl+C）。
+    fn copy_selected_cli_row(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.cli_selected_row else {
+            return;
+        };
+        let text = self.state.read(cx).cli_row_text(row);
+        if !text.is_empty() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
     }
 
     /// 把活动任务的草稿装回两个输入框（切换/新建后调用）。
@@ -273,9 +406,12 @@ impl MainWindow {
         self.agent_input.update(cx, |input, cx| {
             input.set_value(InputContent::new(agent_draft), window, cx);
         });
+        let _ = cli_draft;
         self.cli_input.update(cx, |input, cx| {
-            input.set_value(InputContent::new(cli_draft), window, cx);
+            input.set_value(InputContent::new(""), window, cx);
         });
+        // 捕获框清空后同步清零「已发送」记录：切换任务不应被当成删字符。
+        self.cli_last_input.clear();
     }
 
     /// 进入标题编辑态：记录任务 id 并把原标题填入编辑框。
@@ -350,13 +486,22 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// 回车执行 CLI 命令，并同步输入框与草稿。
+    /// 回车：向 PTY 发送 Enter；进程已退出时按回车重启会话。
     fn submit_cli(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_cli_draft(cx);
-        self.state.update(cx, |s, _cx| s.run_cli_draft());
+        let exited = self.state.read(cx).cli_exited();
+        if exited {
+            self.state.update(cx, |s, _cx| s.restart_cli_session());
+            cx.notify();
+            return;
+        }
+        self.sync_cli_draft(window, cx);
+        self.state.update(cx, |s, _cx| s.write_cli_input(b"\r"));
+        // 回车后清空捕获框与已发送记录：下一行从空白开始，避免与上一轮的
+        // 文本前缀比较时误判为「删除一部分」。
         self.cli_input.update(cx, |input, cx| {
             input.set_value(InputContent::new(""), window, cx);
         });
+        self.cli_last_input.clear();
         cx.notify();
     }
 }
@@ -498,7 +643,6 @@ impl Render for MainWindow {
                                                 |this, _ev, window, cx| {
                                                     // 先把当前输入存回旧任务，再新建（new_task 会切 active_task）。
                                                     this.sync_agent_draft(cx);
-                                                    this.sync_cli_draft(cx);
                                                     this.state
                                                         .update(cx, |s, _cx| s.new_task());
                                                     this.load_active_drafts(window, cx);
@@ -761,7 +905,6 @@ impl Render for MainWindow {
                                                 .on_click(cx.listener(
                                                     |this, _ev, window, cx| {
                                                         this.sync_agent_draft(cx);
-                                                        this.sync_cli_draft(cx);
                                                         this.state
                                                             .update(cx, |s, _cx| s.retry_service());
                                                         this.load_active_drafts(window, cx);
@@ -838,14 +981,42 @@ impl Render for MainWindow {
                                     )
                                 }
                                 AppTab::Cli => {
-                                    cli_tab::cli_pane(
-                                        self.state.clone(),
-                                        &self.cli_input,
-                                        &self.cli_scroll,
-                                        &mut self.cli_last_len,
-                                        cx,
-                                    )
-                                }                            }),
+                                    // 进入 CLI 页签时把焦点交给隐藏的 IME 捕获框，
+                                    // 键盘直接进终端。
+                                    self.cli_input.update(cx, |input, cx| {
+                                        input.focus(window, cx);
+                                    });
+                                    div()
+                                        .id("cli-root")
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .h_full()
+                                        .on_key_down(cx.listener(
+                                            |this, ev: &gpui::KeyDownEvent, window, cx| {
+                                                this.handle_cli_key(ev, window, cx);
+                                            },
+                                        ))
+                                        .on_click(cx.listener(
+                                            |this, _ev, window, cx| {
+                                                this.cli_input.update(cx, |input, cx| {
+                                                    input.focus(window, cx);
+                                                });
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(cli_tab::cli_pane(
+                                            self.state.clone(),
+                                            &self.cli_input,
+                                            &self.cli_scroll,
+                                            &mut self.cli_last_len,
+                                            self.cli_selected_row,
+                                            cx,
+                                        ))
+                                        .into_any_element()
+                                }
+                            }),
                     ),
             )
     }
@@ -1882,4 +2053,38 @@ fn activity_panel(activity: &[ActivityEntry], running_since: Option<std::time::I
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pty_input_delta;
+
+    #[test]
+    fn pty_input_delta_appends_typed_text() {
+        assert_eq!(pty_input_delta("", "ab"), b"ab");
+        assert_eq!(pty_input_delta("ab", "abc"), b"c");
+    }
+
+    #[test]
+    fn pty_input_delta_backspace_sends_del() {
+        // 输入了 abc 后删掉 c，再补一个 x：期望 DEL + 'x'
+        assert_eq!(pty_input_delta("abc", "ab"), vec![0x7f]);
+        assert_eq!(pty_input_delta("ab", "abc"), b"c");
+    }
+
+    #[test]
+    fn pty_input_delta_space_is_sent() {
+        // 空格必须作为字节发出（之前不显示就是被吞了）
+        assert_eq!(pty_input_delta("ab", "ab "), b" ");
+    }
+
+    #[test]
+    fn pty_input_delta_replace_middle() {
+        // 从 'abc' 改成 'axc'：删 2（bc）再加 xc
+        assert_eq!(pty_input_delta("abc", "axc"), {
+            let mut v = vec![0x7f, 0x7f];
+            v.extend_from_slice(b"xc");
+            v
+        });
+    }
 }

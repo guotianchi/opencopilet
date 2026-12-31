@@ -28,9 +28,19 @@ pub struct Config {
     /// Python 侧 web_search 每次工具调用直接读该字段，因此 GUI 保存后立即生效。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search_level: Option<String>,
+    /// 默认 Agent 执行模式：`fast` 极速 / `auto` 自动 / `extreme` 极致
+    /// （缺省视为 `auto`）。`opencopilet mode <值>` 写入，`agent` 未显式传
+    /// `--mode` 时使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
     /// LangSmith 追踪配置（Developer 免费档；None = 未配置过）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub langsmith: Option<LangSmithConfig>,
+    /// 点击窗口左上角关闭按钮的行为：`hide` 隐藏窗口（默认，窗口不显示且程序留在后台）|
+    /// `close` 关闭窗口并退出应用。GUI 主窗口在 `on_window_should_close` 读取该项；
+    /// 设置界面以开关表示：关闭 = `hide`，开启 = `close`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_button_action: Option<String>,
 }
 
 /// LangSmith 追踪配置：GUI 设置窗口写入，Python harness 每次请求前读盘注入环境变量。
@@ -49,6 +59,14 @@ impl LangSmithConfig {
     pub fn effective_enabled(&self) -> bool {
         self.enabled && !self.api_key.trim().is_empty()
     }
+}
+
+/// 窗口关闭按钮行为的合法档位。
+pub const CLOSE_BUTTON_ACTIONS: [&str; 2] = ["hide", "close"];
+
+/// 关闭按钮行为是否隐藏窗口：缺省或非法值一律回退 `hide`（默认隐藏，不退出）。
+pub fn close_button_hides_window(raw: Option<&str>) -> bool {
+    !matches!(raw.map(str::trim).unwrap_or("hide"), "close")
 }
 
 /// 联网搜索强度的合法档位（顺序即 GUI 展示顺序）。
@@ -320,10 +338,12 @@ mod tests {
             model: None,
             servers,
             web_search_level: Some("standard".to_string()),
+            execution_mode: Some("fast".to_string()),
             langsmith: Some(LangSmithConfig {
                 enabled: true,
                 api_key: "lsv2_test".to_string(),
             }),
+            close_button_action: None,
         }
     }
 
@@ -336,6 +356,7 @@ mod tests {
         assert_eq!(parsed.models[0].api_key, "test-key");
         assert!(parsed.model.is_none(), "新格式不保留旧字段");
         assert_eq!(parsed.servers["github"].token, "test-token");
+        assert_eq!(parsed.execution_mode.as_deref(), Some("fast"));
     }
 
     #[test]
@@ -540,5 +561,14 @@ api_key = "old-key"
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_button_action_defaults_to_hide() {
+        assert!(close_button_hides_window(None));
+        assert!(close_button_hides_window(Some("hide")));
+        assert!(close_button_hides_window(Some("invalid")));
+        assert!(!close_button_hides_window(Some("close")));
+        assert!(!close_button_hides_window(Some(" close ")));
     }
 }

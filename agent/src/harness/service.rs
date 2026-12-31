@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use super::protocol::{parse_event_line, ChatRequest, HarnessEvent};
-use super::subprocess::{ensure_venv, harness_dir};
+use super::subprocess::{ensure_venv, find_uv, harness_dir};
 
 /// 单次事件读取的结果（带超时的轮询）。
 #[derive(Debug)]
@@ -41,7 +41,10 @@ impl HarnessService {
     pub fn start() -> Result<Self> {
         let dir = harness_dir();
         ensure_venv(&dir)?;
-        let mut child = Command::new("uv")
+        // GUI 从 Finder 双击启动时 PATH 常缺 /usr/local/bin，须用 find_uv() 定位
+        // 到 postinstall 安装的 uv（PATH 或 /usr/local/bin/uv、/usr/local/uv）。
+        let uv = find_uv().with_context(|| "未检测到 uv")?;
+        let mut child = Command::new(&uv)
             .args(["run", "python", "-m", "opencopilet_harness", "--serve"])
             .current_dir(&dir)
             .stdin(Stdio::piped())
