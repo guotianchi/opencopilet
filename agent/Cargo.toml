@@ -1,13 +1,13 @@
 [package]
-name = "opencopilet-agent"
+name = "xharness-agent"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-opencopilet-common = { path = "../common" }
-opencopilet-mcp = { path = "../mcp" }
+xharness-common = { path = "../common" }
+xharness-mcp = { path = "../mcp" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

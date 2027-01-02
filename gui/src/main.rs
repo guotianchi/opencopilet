@@ -1,4 +1,4 @@
-//! opencopilet GUI：基于 gpui 的桌面界面。
+//! xharness GUI：基于 gpui 的桌面界面。
 //!
 //! 布局对齐 WorkBuddy 主界面：左侧「新建任务」+ 任务列表，中间页签
 //! （Agent 对话 / CLI 终端）；设置走独立窗口。
@@ -45,6 +45,8 @@ fn hide_main_window(window: &Window) {
 }
 
 fn main() {
+    // 旧版（opencopilet 命名）数据目录一次性迁移到新命名目录。
+    xharness_common::config::migrate_legacy_data_dirs();
     // 注册 Lucide 图标资产源：Icon 按路径加载 icons/*.svg，不注册则画空白。
     // macOS 默认 QuitMode::Explicit：关闭最后一个窗口后进程仍存活，Dock 图标与运行点
     // 一直在。隐藏模式下关闭按钮被拦截（窗口从屏幕与最小化列表消失）；关闭模式下
@@ -73,7 +75,7 @@ fn main() {
             ))),
             // 原生标题栏：带窗口标题与 macOS 红绿灯（关闭/最小化/全屏）按钮。
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("opencopilet-harness".into()),
+                title: Some("xharness-harness".into()),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
@@ -85,9 +87,9 @@ fn main() {
             // 配置 close_button_action = "close" 时才真正关闭；配合
             // QuitMode::LastWindowClosed，最后一个窗口关闭即退出应用。
             window.on_window_should_close(cx, |window, _cx| {
-                let hides = opencopilet_common::config::load()
+                let hides = xharness_common::config::load()
                     .map(|cfg| {
-                        opencopilet_common::config::close_button_hides_window(
+                        xharness_common::config::close_button_hides_window(
                             cfg.close_button_action.as_deref(),
                         )
                     })
@@ -502,6 +504,9 @@ impl MainWindow {
             input.set_value(InputContent::new(""), window, cx);
         });
         self.cli_last_input.clear();
+        self.cli_input.update(cx, |input, cx| {
+            input.set_value(InputContent::new(""), window, cx);
+        });
         cx.notify();
     }
 }
@@ -555,7 +560,7 @@ impl Render for MainWindow {
                             .text_sm()
                             .text_color(rgb(0x748ffc))
                             .font_family("Menlo")
-                            .child("opencopilet_harness"),
+                            .child("xharness_harness"),
                     )
                     .child(
                         div()
@@ -1483,7 +1488,7 @@ fn model_picker(
     let current = current_model.clone().unwrap_or_else(|| "默认".to_string());
     let menu_open = menu_open == Some(task_id);
     // 每次渲染读取磁盘配置，拿可选模型名（成本低：几百字节 TOML）。
-    let model_names: Vec<String> = opencopilet_common::config::load()
+    let model_names: Vec<String> = xharness_common::config::load()
         .map(|cfg| cfg.models.iter().map(|m| m.name.clone()).collect())
         .unwrap_or_default();
 

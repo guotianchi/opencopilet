@@ -18,7 +18,7 @@ execution_mode: null
 execution_plan_hash: null
 execution_plan_revision: null
 batches_completed: 0
-test_result: pass: cargo test -p opencopilet-common -p opencopilet-gui
+test_result: pass: cargo test -p xharness-common -p xharness-gui
 spec_merged: false
 spec_publication_receipt: null
 

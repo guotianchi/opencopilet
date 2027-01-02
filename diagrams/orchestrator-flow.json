@@ -1,6 +1,6 @@
 {
   "type": "flowchart",
-  "title": "OpenCopilet 编排状态机",
+  "title": "XHarness 编排状态机",
   "subtitle": "LangGraph 外层图：路由 → 规划 → 执行 → 验收 → 交付",
   "eyebrow": "orchestrator.py · run_orchestration",
   "lang": "zh-CN",
@@ -31,11 +31,11 @@
     ["deliver","end","","primary"]
   ],
   "evidence": [
-    {"id":"router","file":"harness/src/opencopilet_harness/orchestrator.py","line":115},
-    {"id":"planner","file":"harness/src/opencopilet_harness/orchestrator.py","line":135},
-    {"id":"executor","file":"harness/src/opencopilet_harness/orchestrator.py","line":200},
-    {"id":"reviewer","file":"harness/src/opencopilet_harness/orchestrator.py","line":220},
-    {"id":"replanner","file":"harness/src/opencopilet_harness/orchestrator.py","line":253},
-    {"id":"deliver","file":"harness/src/opencopilet_harness/orchestrator.py","line":289}
+    {"id":"router","file":"harness/src/xharness_harness/orchestrator.py","line":115},
+    {"id":"planner","file":"harness/src/xharness_harness/orchestrator.py","line":135},
+    {"id":"executor","file":"harness/src/xharness_harness/orchestrator.py","line":200},
+    {"id":"reviewer","file":"harness/src/xharness_harness/orchestrator.py","line":220},
+    {"id":"replanner","file":"harness/src/xharness_harness/orchestrator.py","line":253},
+    {"id":"deliver","file":"harness/src/xharness_harness/orchestrator.py","line":289}
   ]
 }

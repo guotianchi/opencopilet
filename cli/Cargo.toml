@@ -1,21 +1,21 @@
 [package]
-name = "opencopilet-cli"
+name = "xharness-cli"
 version = "0.1.0"
 edition = "2024"
 
 [lib]
-name = "opencopilet_cli"
+name = "xharness_cli"
 path = "src/lib.rs"
 
 [[bin]]
-name = "opencopilet"
+name = "xharness"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-opencopilet-common = { path = "../common" }
-opencopilet-agent = { path = "../agent" }
-opencopilet-mcp = { path = "../mcp" }
+xharness-common = { path = "../common" }
+xharness-agent = { path = "../agent" }
+xharness-mcp = { path = "../mcp" }
 serde_json.workspace = true
 tokio.workspace = true

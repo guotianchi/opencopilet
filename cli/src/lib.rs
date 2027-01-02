@@ -1,4 +1,4 @@
-//! OpenCopilet：配置大模型、连接 MCP 服务、通过 CLI 或 agent 操作工具。
+//! XHarness：配置大模型、连接 MCP 服务、通过 CLI 或 agent 操作工具。
 //!
 //! `run()` 是库入口，GUI 复用同一套 clap 命令处理；二进制只是薄封装。
 
@@ -7,13 +7,13 @@ use clap::{Parser, Subcommand};
 
 /// 库对外的结果别名。
 pub type Result = anyhow::Result<()>;
-use opencopilet_common::config::{self, McpServerConfig, ModelConfig};
-use opencopilet_mcp::manager::McpManager;
+use xharness_common::config::{self, McpServerConfig, ModelConfig};
+use xharness_mcp::manager::McpManager;
 use std::io::{self, Write};
 use std::time::Duration;
 
 #[derive(Debug, Parser)]
-#[command(name = "opencopilet", version, about = "OpenCopilet-Harness")]
+#[command(name = "xharness", version, about = "XHarness-Harness")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -40,8 +40,10 @@ where
     O: Write,
     E: Write,
 {
-    let mut argv: Vec<String> = vec!["opencopilet".to_string()];
+    let mut argv: Vec<String> = vec!["xharness".to_string()];
     argv.extend(args.into_iter().map(Into::into));
+    // 旧版（opencopilet 命名）数据目录一次性迁移到新命名目录。
+    xharness_common::config::migrate_legacy_data_dirs();
     // 用 try_parse_from：parse_from 在解析失败/--help 时会 exit 整个进程，
     // GUI 调用路径上会表现为整个窗口闪退。
     let cli = match Cli::try_parse_from(argv) {
@@ -85,22 +87,22 @@ async fn dispatch(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result 
     }
 }
 
-/// 卸载 OpenCopilet：以 sudo 删除 .pkg 安装的 GUI/CLI/harness/uv 及 pkg 收据。
+/// 卸载 XHarness：以 sudo 删除 .pkg 安装的 GUI/CLI/harness/uv 及 pkg 收据。
 ///
-/// 保留用户数据 `~/.config/opencopilet`。若用户非 root，会提示输入管理员密码。
+/// 保留用户数据 `~/.config/xharness`。若用户非 root，会提示输入管理员密码。
 /// 关键：sudo 需要终端 TTY 才能弹出密码提示，因此这里用继承 stdio 的子进程
 /// （而非 .output() 捕获管道），否则 sudo 因无 TTY 静默失败，卸载会"假成功"。
 fn handle_uninstall(out: &mut dyn Write) -> Result {
     let targets = [
-        "/Applications/OpenCopilet.app",
-        "/usr/local/bin/opencopilet",
+        "/Applications/XHarness.app",
+        "/usr/local/bin/xharness",
         "/usr/local/bin/uv",
         "/usr/local/bin/uvx",
         "/usr/local/uv",
         "/usr/local/uvx",
         "/usr/local/env",
         "/usr/local/env.fish",
-        "/usr/local/share/opencopilet",
+        "/usr/local/share/xharness",
     ];
     // 非 root 时通过 sudo 提权（会提示输入管理员密码）。
     // 用绝对路径 /usr/bin/id：osascript `with administrator privileges` 的受限环境 PATH
@@ -113,7 +115,7 @@ fn handle_uninstall(out: &mut dyn Write) -> Result {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim() == "0")
         .unwrap_or(false);
-    writeln!(out, "卸载 OpenCopilet（删除安装文件与 pkg 收据，保留 ~/.config/opencopilet）")?;
+    writeln!(out, "卸载 XHarness（删除安装文件与 pkg 收据，保留 ~/.config/xharness）")?;
     let _ = out.flush();
     let mut failed = 0;
     // 执行 `sudo <bin> <args...>`（非 root）或 `<bin> <args...>`（root）。
@@ -139,13 +141,13 @@ fn handle_uninstall(out: &mut dyn Write) -> Result {
     }
     // 移除 pkg 收据（若通过 .pkg 安装过）；用绝对路径绕开环境里可能的 safe-delete 包装。
     let forget = if is_root {
-        std::process::Command::new("/usr/sbin/pkgutil").arg("--forget").arg("com.tianruan.opencopilet").status()
+        std::process::Command::new("/usr/sbin/pkgutil").arg("--forget").arg("com.tianruan.xharness").status()
     } else {
-        std::process::Command::new("sudo").arg("/usr/sbin/pkgutil").arg("--forget").arg("com.tianruan.opencopilet").status()
+        std::process::Command::new("sudo").arg("/usr/sbin/pkgutil").arg("--forget").arg("com.tianruan.xharness").status()
     };
     match forget {
         Ok(status) if status.success() => {
-            writeln!(out, "已移除 pkg 收据 com.tianruan.opencopilet")?;
+            writeln!(out, "已移除 pkg 收据 com.tianruan.xharness")?;
         }
         Ok(status) => {
             writeln!(out, "  移除收据失败（pkgutil exit {status}）")?;
@@ -157,8 +159,8 @@ fn handle_uninstall(out: &mut dyn Write) -> Result {
         }
     }
     if failed == 0 {
-        writeln!(out, "完成：OpenCopilet 已卸载。")?;
-        writeln!(out, "保留的用户数据：~/.config/opencopilet（如需一并删除：rm -rf ~/.config/opencopilet）")?;
+        writeln!(out, "完成：XHarness 已卸载。")?;
+        writeln!(out, "保留的用户数据：~/.config/xharness（如需一并删除：rm -rf ~/.config/xharness）")?;
     } else {
         writeln!(out, "卸载未完成：{failed} 项删除失败，请检查上述输出后重试。")?;
     }
@@ -184,7 +186,7 @@ fn handle_mode_at(path: &std::path::Path, value: Option<String>, out: &mut dyn W
         None => {
             let cur = normalize_mode(cfg.execution_mode.as_deref().unwrap_or("auto"));
             writeln!(out, "当前默认执行模式：{}（{}）", cur, mode_label(&cur))?;
-            writeln!(out, "用法：opencopilet mode <fast|auto|extreme>（极速 / 自动 / 极致）")?;
+            writeln!(out, "用法：xharness mode <fast|auto|extreme>（极速 / 自动 / 极致）")?;
             Ok(())
         }
         Some(requested) => {
@@ -242,9 +244,9 @@ fn mode_label(mode: &str) -> &'static str {
 fn resolve_model_switch(
     cfg: &config::Config,
     requested: &str,
-) -> Option<opencopilet_agent::harness::ModelSpec> {
+) -> Option<xharness_agent::harness::ModelSpec> {
     cfg.model_by_name(requested.trim()).map(|m| {
-        opencopilet_agent::harness::ModelSpec {
+        xharness_agent::harness::ModelSpec {
             name: m.name.clone(),
             base_url: m.base_url.clone(),
             api_key: m.api_key.clone(),
@@ -287,7 +289,7 @@ enum Command {
         /// fast（极速）/ auto（自动）/ extreme（极致）；省略则显示当前默认
         value: Option<String>,
     },
-    /// 卸载 OpenCopilet：删除安装文件与 pkg 收据（保留用户数据）
+    /// 卸载 XHarness：删除安装文件与 pkg 收据（保留用户数据）
     Uninstall,
 }
 
@@ -403,22 +405,22 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
             found
         }
         None => cfg.active_model().cloned()
-            .context("尚未配置大模型，请先运行 opencopilet model add 添加模型")?,
+            .context("尚未配置大模型，请先运行 xharness model add 添加模型")?,
     };
     ensure!(
         !model.name.trim().is_empty(),
-        "尚未配置 model，请先运行 opencopilet model add <name> --base-url <url> --api-key <key>"
+        "尚未配置 model，请先运行 xharness model add <name> --base-url <url> --api-key <key>"
     );
 
-    let mut model_spec = opencopilet_agent::harness::ModelSpec {
+    let mut model_spec = xharness_agent::harness::ModelSpec {
         name: model.name,
         base_url: model.base_url,
         api_key: model.api_key,
     };
-    let mcp_specs: Vec<opencopilet_agent::harness::McpServerSpec> = mcp_file
+    let mcp_specs: Vec<xharness_agent::harness::McpServerSpec> = mcp_file
         .mcp_servers
         .iter()
-        .map(|(name, entry)| opencopilet_agent::harness::McpServerSpec {
+        .map(|(name, entry)| xharness_agent::harness::McpServerSpec {
             name: name.clone(),
             url: entry.url.clone(),
             headers: entry.headers.clone(),
@@ -432,8 +434,8 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
     ];
     let workspace_root = std::env::current_dir().context("读取当前目录失败")?;
 
-    let mut sub = opencopilet_agent::harness::HarnessSubprocess::spawn()?;
-    let mut history: Vec<opencopilet_agent::harness::ChatMessage> = Vec::new();
+    let mut sub = xharness_agent::harness::HarnessSubprocess::spawn()?;
+    let mut history: Vec<xharness_agent::harness::ChatMessage> = Vec::new();
     let mut mode = normalize_mode(
         args.mode
             .as_deref()
@@ -443,7 +445,7 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
 
     match args.prompt {
         Some(prompt) => {
-            history.push(opencopilet_agent::harness::ChatMessage {
+            history.push(xharness_agent::harness::ChatMessage {
                 role: "user".into(),
                 content: prompt,
             });
@@ -556,7 +558,7 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
                     continue;
                 }
 
-                history.push(opencopilet_agent::harness::ChatMessage {
+                history.push(xharness_agent::harness::ChatMessage {
                     role: "user".into(),
                     content: input.to_string(),
                 });
@@ -573,7 +575,7 @@ async fn handle_agent(args: AgentArgs, out: &mut dyn Write, err: &mut dyn Write)
                 );
                 match answer {
                     Ok(text) => {
-                        history.push(opencopilet_agent::harness::ChatMessage {
+                        history.push(xharness_agent::harness::ChatMessage {
                             role: "assistant".into(),
                             content: text,
                         });
@@ -604,17 +606,17 @@ fn handle_shell(out: &mut dyn Write, _err: &mut dyn Write) -> Result {
 /// token 逐段写 `out`；todos/工具/子 agent 打灰色过程行到 `err`；
 /// confirm_request 终端 y/N 回传；error 事件转 Err。
 fn harness_chat(
-    sub: &mut opencopilet_agent::harness::HarnessSubprocess,
-    model: &opencopilet_agent::harness::ModelSpec,
-    history: &[opencopilet_agent::harness::ChatMessage],
+    sub: &mut xharness_agent::harness::HarnessSubprocess,
+    model: &xharness_agent::harness::ModelSpec,
+    history: &[xharness_agent::harness::ChatMessage],
     workspace_root: &str,
-    mcp_servers: &[opencopilet_agent::harness::McpServerSpec],
+    mcp_servers: &[xharness_agent::harness::McpServerSpec],
     dangerous: &[String],
     execution_mode: &str,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> anyhow::Result<String> {
-    let req = opencopilet_agent::harness::ChatRequest::chat(
+    let req = xharness_agent::harness::ChatRequest::chat(
         format!("req-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()),
         model.clone(),
         history.to_vec(),
@@ -763,7 +765,7 @@ async fn handle_tool(args: ToolArgs, out: &mut dyn Write) -> Result {
                             tool.description.unwrap_or_default())?;
                     }
                 }
-                let local = opencopilet_agent::local_tools::default_local_tools();
+                let local = xharness_agent::local_tools::default_local_tools();
                 if !local.is_empty() {
                     writeln!(out, "[本地工具]")?;
                     for tool in &local {
@@ -795,7 +797,7 @@ fn get_server<'a>(
         .mcp_servers
         .get(name)
         .map(|entry| entry.to_server_config())
-        .with_context(|| format!("未配置 MCP 服务 '{name}'，请先运行 opencopilet mcp add {name}"))
+        .with_context(|| format!("未配置 MCP 服务 '{name}'，请先运行 xharness mcp add {name}"))
 }
 
 /// config model add/remove/use/list：多模型列表管理。
@@ -856,7 +858,7 @@ fn handle_model(action: ModelAction, out: &mut dyn Write) -> Result {
         ModelAction::List => {
             let cfg = config::load().context("加载配置失败")?;
             if cfg.models.is_empty() {
-                writeln!(out, "尚未配置大模型；用 opencopilet model add <name> --base-url <url> --api-key <key> 添加")?;
+                writeln!(out, "尚未配置大模型；用 xharness model add <name> --base-url <url> --api-key <key> 添加")?;
                 return Ok(());
             }
             for (index, m) in cfg.models.iter().enumerate() {
@@ -879,7 +881,7 @@ fn handle_mcp(action: McpAction, out: &mut dyn Write) -> Result {
         } => {
             let mut mcp_file = config::load_mcp_servers().context("加载 MCP 配置失败")?;
             if mcp_file.mcp_servers.contains_key(&name) {
-                anyhow::bail!("MCP 服务 '{name}' 已存在；如需修改用 opencopilet mcp edit 打开配置文件");
+                anyhow::bail!("MCP 服务 '{name}' 已存在；如需修改用 xharness mcp edit 打开配置文件");
             }
             mcp_file
                 .mcp_servers
@@ -924,7 +926,7 @@ fn handle_mcp(action: McpAction, out: &mut dyn Write) -> Result {
         McpAction::List => {
             let mcp_file = config::load_mcp_servers().context("加载 MCP 配置失败")?;
             if mcp_file.mcp_servers.is_empty() {
-                writeln!(out, "尚未配置 MCP 服务；用 opencopilet mcp add <name> --url <url> 添加，或 opencopilet mcp edit 直接编辑配置文件")?;
+                writeln!(out, "尚未配置 MCP 服务；用 xharness mcp add <name> --url <url> 添加，或 xharness mcp edit 直接编辑配置文件")?;
                 return Ok(());
             }
             for (name, server) in &mcp_file.mcp_servers {
@@ -1010,7 +1012,7 @@ mod tests {
 
     #[test]
     fn agent_accepts_mode_flag() {
-        let cli = Cli::try_parse_from(["opencopilet", "agent", "--mode", "fast"])
+        let cli = Cli::try_parse_from(["xharness", "agent", "--mode", "fast"])
             .expect("agent --mode 应能解析");
         match cli.command {
             Command::Agent { mode, .. } => assert_eq!(mode.as_deref(), Some("fast")),
@@ -1020,9 +1022,9 @@ mod tests {
 
     #[test]
     fn chat_request_carries_execution_mode() {
-        let req = opencopilet_agent::harness::ChatRequest::chat(
+        let req = xharness_agent::harness::ChatRequest::chat(
             "req-1",
-            opencopilet_agent::harness::ModelSpec {
+            xharness_agent::harness::ModelSpec {
                 name: "m".into(),
                 base_url: "http://x".into(),
                 api_key: "k".into(),
@@ -1042,23 +1044,23 @@ mod tests {
 
     #[test]
     fn shell_subcommand_parses() {
-        let cli = Cli::try_parse_from(["opencopilet", "shell"]).expect("shell 子命令应存在");
+        let cli = Cli::try_parse_from(["xharness", "shell"]).expect("shell 子命令应存在");
         assert!(matches!(cli.command, Command::Shell));
     }
 
     #[test]
     fn uninstall_subcommand_parses() {
-        let cli = Cli::try_parse_from(["opencopilet", "uninstall"])
+        let cli = Cli::try_parse_from(["xharness", "uninstall"])
             .expect("uninstall 子命令应存在");
         assert!(matches!(cli.command, Command::Uninstall));
     }
 
     #[test]
     fn mode_subcommand_parses_optional_value() {
-        let cli = Cli::try_parse_from(["opencopilet", "mode"]).expect("mode 子命令应存在");
+        let cli = Cli::try_parse_from(["xharness", "mode"]).expect("mode 子命令应存在");
         assert!(matches!(cli.command, Command::Mode { value: None }));
 
-        let cli = Cli::try_parse_from(["opencopilet", "mode", "fast"]).expect("mode fast 应能解析");
+        let cli = Cli::try_parse_from(["xharness", "mode", "fast"]).expect("mode fast 应能解析");
         match cli.command {
             Command::Mode { value } => assert_eq!(value.as_deref(), Some("fast")),
             _ => panic!("应解析为 Mode 子命令"),
@@ -1076,7 +1078,7 @@ mod tests {
     #[test]
     fn handle_mode_at_shows_default_and_persists_valid_value() {
         let dir = std::env::temp_dir().join(format!(
-            "opencopilet-cli-mode-test-{}",
+            "xharness-cli-mode-test-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import opencopilet_harness.langsmith_config as lsc
+import xharness_harness.langsmith_config as lsc
 
 
 def _write_config(path: Path, enabled: bool, api_key: str) -> None:

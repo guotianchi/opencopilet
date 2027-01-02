@@ -1,4 +1,4 @@
-//! stdio 行分隔 JSON 协议（与 harness/src/opencopilet_harness/protocol.py 对拍）。
+//! stdio 行分隔 JSON 协议（与 harness/src/xharness_harness/protocol.py 对拍）。
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

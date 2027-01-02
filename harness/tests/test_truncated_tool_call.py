@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 
-from opencopilet_harness.agent_factory import (
+from xharness_harness.agent_factory import (
     _sanitize_final_answer,
     looks_like_truncated_tool_call,
 )

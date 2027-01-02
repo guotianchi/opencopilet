@@ -8,8 +8,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from opencopilet_harness.usage_recorder import UsageRecorder, ensure_usage_table
-from opencopilet_harness.storage import Storage
+from xharness_harness.usage_recorder import UsageRecorder, ensure_usage_table
+from xharness_harness.storage import Storage
 
 
 class _Gen:
@@ -42,7 +42,7 @@ class _GenWithMsg:
 
 
 def _tmp_db() -> str:
-    fd, path = tempfile.mkstemp(prefix="opencopilet-usage-", suffix=".db")
+    fd, path = tempfile.mkstemp(prefix="xharness-usage-", suffix=".db")
     os.close(fd)
     conn = sqlite3.connect(path)
     ensure_usage_table(conn)

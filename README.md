@@ -1,4 +1,4 @@
-# OpenCopilet
+# XHarness
 
 大模型 + MCP 工具助手：Rust 接口层（CLI / GUI）+ Python Deep Agents 执行核心。
 
@@ -7,12 +7,12 @@
 ```
 ┌──────────────────────────────────────────────────────┐
 │  Rust 接口层                                          │
-│  ├─ cli/   opencopilet 二进制（model/mcp/tool/agent） │
-│  └─ gui/   opencopilet-gui 桌面应用（gpui）            │
+│  ├─ cli/   xharness 二进制（model/mcp/tool/agent） │
+│  └─ gui/   xharness-gui 桌面应用（gpui）            │
 └───────────────┬──────────────────────────────────────┘
                 │ stdio 行分隔 JSON 协议
                 │ （agent/src/harness/protocol.rs
-                │  ↔ harness/src/opencopilet_harness/protocol.py）
+                │  ↔ harness/src/xharness_harness/protocol.py）
 ┌───────────────▼──────────────────────────────────────┐
 │  Python 执行核心（harness/，uv 管理）                  │
 │  ├─ agent_factory.py  create_deep_agent 装配         │
@@ -25,7 +25,7 @@
 
 - **CLI**：每个 `agent` 请求起一个 Python 子进程（接受冷启动），Rust 在内存里维护多轮历史。
 - **GUI**：共用一个 `--serve` 常驻服务（`agent/src/harness/service.rs` 管理）；任务列表与
-  对话历史经 IPC 读写 `~/.config/opencopilet/sessions.db`（tasks 表 + LangGraph
+  对话历史经 IPC 读写 `~/.config/xharness/sessions.db`（tasks 表 + LangGraph
   SqliteSaver，thread_id = task_id）。
 - **配置权威在 Rust**：模型三件套、MCP 服务、危险工具清单随每个请求传给 Python。
 - **HITL**：危险工具调用时 Python 发 `confirm_request` 挂起，Rust 弹终端 y/N（CLI）
@@ -42,12 +42,12 @@ cargo test --workspace
 cd harness && uv sync
 
 # CLI
-./target/debug/opencopilet model add ...   # 配置模型
-./target/debug/opencopilet agent "你好"    # 单次问答
-./target/debug/opencopilet agent           # REPL
+./target/debug/xharness model add ...   # 配置模型
+./target/debug/xharness agent "你好"    # 单次问答
+./target/debug/xharness agent           # REPL
 
 # GUI
-env -u NODE_OPTIONS ./target/debug/opencopilet-gui
+env -u NODE_OPTIONS ./target/debug/xharness-gui
 ```
 
 `uv` 未安装时：`curl -LsSf https://astral.sh/uv/install.sh | sh`。
@@ -62,9 +62,9 @@ env -u NODE_OPTIONS ./target/debug/opencopilet-gui
 ## 分发注意
 
 - GUI/CLI 分发需携带 `harness/` 目录；运行时按 exe 同级目录或
-  `OPENCOPILET_HARNESS_DIR` 定位（当前按仓库布局推导）。
+  `XHARNESS_HARNESS_DIR` 定位（当前按仓库布局推导）。
 - `.venv` 缺失时自动 `uv sync --frozen`（需要 `uv.lock` 与网络或本地缓存）。
-- 每任务工作区：`~/OpenCopilet/workspace/task-<id>`（CLI 为当前目录）。
+- 每任务工作区：`~/XHarness/workspace/task-<id>`（CLI 为当前目录）。
 
 ## 协议（stdio 行分隔 JSON）
 
@@ -80,7 +80,7 @@ task.create / task.list / task.delete / task.set_model / task.messages）、`mod
 
 ## 存储
 
-- 新存储：`~/.config/opencopilet/sessions.db`（Python 侧；tasks 元数据 + LangGraph
+- 新存储：`~/.config/xharness/sessions.db`（Python 侧；tasks 元数据 + LangGraph
   checkpoint，WAL）。删除任务即删全部对话状态。
-- 旧 `~/.config/opencopilet/history.db`（GUI rusqlite）已弃用且**不迁移**；升级后
+- 旧 `~/.config/xharness/history.db`（GUI rusqlite）已弃用且**不迁移**；升级后
   GUI 任务列表来自 sessions.db，旧对话记录保留在原文件中留档，可手动删除。

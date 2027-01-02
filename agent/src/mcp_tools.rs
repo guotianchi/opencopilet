@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
 
-use opencopilet_mcp::manager::{McpManager, ToolInfo};
+use xharness_mcp::manager::{McpManager, ToolInfo};
 
 use crate::local_tools::ToolResult;
 use crate::local_tools::Tool;

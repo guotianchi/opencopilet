@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from opencopilet_harness.agent_factory import WorkspaceWriteGuardMiddleware
+from xharness_harness.agent_factory import WorkspaceWriteGuardMiddleware
 
 
 def _invoke(mw: WorkspaceWriteGuardMiddleware, name: str, args: dict, called: list):

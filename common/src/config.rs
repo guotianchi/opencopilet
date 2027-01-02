@@ -29,7 +29,7 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search_level: Option<String>,
     /// 默认 Agent 执行模式：`fast` 极速 / `auto` 自动 / `extreme` 极致
-    /// （缺省视为 `auto`）。`opencopilet mode <值>` 写入，`agent` 未显式传
+    /// （缺省视为 `auto`）。`xharness mode <值>` 写入，`agent` 未显式传
     /// `--mode` 时使用。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<String>,
@@ -186,12 +186,12 @@ impl McpServersFile {
     }
 }
 
-/// mcp.json 路径：`~/.config/opencopilet/mcp.json`。
+/// mcp.json 路径：`~/.config/xharness/mcp.json`。
 pub fn mcp_config_path() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("读取 HOME 环境变量失败")?;
     Ok(PathBuf::from(home)
         .join(".config")
-        .join("opencopilet")
+        .join("xharness")
         .join("mcp.json"))
 }
 
@@ -254,12 +254,12 @@ pub fn save_mcp_servers(file: &McpServersFile) -> Result<()> {
     save_mcp_servers_to(&mcp_config_path()?, file)
 }
 
-/// 返回配置文件路径：`~/.config/opencopilet/config.toml`。
+/// 返回配置文件路径：`~/.config/xharness/config.toml`。
 pub fn config_path() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("读取 HOME 环境变量失败")?;
     Ok(PathBuf::from(home)
         .join(".config")
-        .join("opencopilet")
+        .join("xharness")
         .join("config.toml"))
 }
 
@@ -316,9 +316,51 @@ pub fn set_private_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 一次性迁移旧目录名（opencopilet 时代）的数据到新目录：
+/// `~/.config/opencopilet` → `~/.config/xharness`，`~/OpenCopilet` → `~/XHarness`。
+///
+/// 规则：源不存在、或目标已存在（视为已迁移/已有新数据）时跳过；
+/// 迁移失败仅记录错误不阻断启动（旧数据仍原地保留，可手工处理）。
+pub fn migrate_legacy_data_dirs() {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let pairs = [
+        (
+            PathBuf::from(&home).join(".config").join("opencopilet"),
+            PathBuf::from(&home).join(".config").join("xharness"),
+        ),
+        (
+            PathBuf::from(&home).join("OpenCopilet"),
+            PathBuf::from(&home).join("XHarness"),
+        ),
+    ];
+    for (legacy, target) in pairs {
+        if !legacy.exists() || target.exists() {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                eprintln!("迁移旧数据目录失败：无法创建 {}: {err}", parent.display());
+                continue;
+            }
+        }
+        if let Err(err) = fs::rename(&legacy, &target) {
+            eprintln!(
+                "迁移旧数据目录失败：{} → {}: {err}（旧数据保留，可手工 mv）",
+                legacy.display(),
+                target.display()
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 修改全局 HOME 环境变量的测试须持有此锁串行执行，避免并行互踩。
+    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn sample_config() -> Config {
         let mut servers = HashMap::new();
@@ -361,9 +403,10 @@ mod tests {
 
     #[test]
     fn legacy_servers_migrate_into_mcp_json() {
+        let _home_guard = HOME_LOCK.lock().unwrap();
         // 隔离 HOME。
         let dir = std::env::temp_dir().join(format!(
-            "opencopilet-migrate-{}-{}",
+            "xharness-migrate-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -515,12 +558,12 @@ api_key = "old-key"
 
     #[test]
     fn missing_file_yields_default() {
-        let path = std::env::temp_dir().join(format!("opencopilet-nonexistent-{}.toml", std::process::id()));
+        let path = std::env::temp_dir().join(format!("xharness-nonexistent-{}.toml", std::process::id()));
         let _ = fs::remove_file(&path);
         let config = load_from(&path).unwrap();
         assert!(config.models.is_empty());
         assert!(config.servers.is_empty());
-        let json_path = std::env::temp_dir().join(format!("opencopilet-nonexistent-{}.json", std::process::id()));
+        let json_path = std::env::temp_dir().join(format!("xharness-nonexistent-{}.json", std::process::id()));
         let _ = fs::remove_file(&json_path);
         let file = load_mcp_servers_from(&json_path).unwrap();
         assert!(file.mcp_servers.is_empty());
@@ -528,7 +571,7 @@ api_key = "old-key"
 
     #[test]
     fn save_then_load_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("opencopilet-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("xharness-test-{}", std::process::id()));
         let path = dir.join("config.toml");
         let _ = fs::remove_dir_all(&dir);
         save_to(&path, &sample_config()).unwrap();
@@ -554,7 +597,7 @@ api_key = "old-key"
     #[test]
     fn saved_file_has_0600_permissions() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("opencopilet-perm-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("xharness-perm-{}", std::process::id()));
         let path = dir.join("config.toml");
         let _ = fs::remove_dir_all(&dir);
         save_to(&path, &sample_config()).unwrap();
@@ -570,5 +613,45 @@ api_key = "old-key"
         assert!(close_button_hides_window(Some("invalid")));
         assert!(!close_button_hides_window(Some("close")));
         assert!(!close_button_hides_window(Some(" close ")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_data_dirs_migrate_to_new_names() {
+        use std::env;
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "xharness-legacy-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".config/opencopilet")).unwrap();
+        fs::create_dir_all(dir.join("OpenCopilet/workspace")).unwrap();
+        fs::write(dir.join(".config/opencopilet/config.toml"), "x = 1").unwrap();
+        let prev_home = unsafe { std::env::var("HOME").ok() };
+        unsafe { std::env::set_var("HOME", &dir) };
+
+        migrate_legacy_data_dirs();
+
+        assert!(dir.join(".config/xharness/config.toml").exists());
+        assert!(!dir.join(".config/opencopilet").exists());
+        assert!(dir.join("XHarness/workspace").exists());
+        assert!(!dir.join("OpenCopilet").exists());
+
+        // 目标已存在时跳过，不覆盖新数据。
+        fs::create_dir_all(dir.join(".config/opencopilet")).unwrap();
+        migrate_legacy_data_dirs();
+        assert!(dir.join(".config/opencopilet").exists());
+        assert!(dir.join(".config/xharness/config.toml").exists());
+
+        match prev_home {
+            Some(h) => unsafe { std::env::set_var("HOME", h) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>OpenCopilet</string>
+	<string>XHarness</string>
 	<key>CFBundleDisplayName</key>
-	<string>OpenCopilet</string>
+	<string>XHarness</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.tianruan.opencopilet</string>
+	<string>com.tianruan.xharness</string>
 	<key>CFBundleExecutable</key>
-	<string>opencopilet-gui</string>
+	<string>xharness-gui</string>
 	<key>CFBundleIconFile</key>
 	<string>icon</string>
 	<key>CFBundlePackageType</key>

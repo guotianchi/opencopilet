@@ -21,7 +21,7 @@ Python harness SHALL 提供 `skill.search` 管理动作：先尝试 skills.sh �
 
 ### Requirement: 安装与安全约束
 
-`skill.install` SHALL 通过匿名可用的 GitHub codeload tar.gz（`refs/heads/<default_branch>`，不受 API 60 次/小时限流影响）下载 `owner/repo`，在压缩包内定位目标 `skill` 目录（任意层级目录名匹配，或仓库根 `SKILL.md`），只提取该目录下文件写入 `~/.agents/skills/<skill>/`。SHALL 拒绝非法技能名（仅允许 `[a-z0-9._-]`）、已存在同名目录、缺少 `SKILL.md`、文件数 > 200、总大小 > 20MB、压缩包 > 50MB；单个文件 > 2MB SHALL 跳过。来源 SHALL 记录在 `~/.config/opencopilet/skills-installed.json`。
+`skill.install` SHALL 通过匿名可用的 GitHub codeload tar.gz（`refs/heads/<default_branch>`，不受 API 60 次/小时限流影响）下载 `owner/repo`，在压缩包内定位目标 `skill` 目录（任意层级目录名匹配，或仓库根 `SKILL.md`），只提取该目录下文件写入 `~/.agents/skills/<skill>/`。SHALL 拒绝非法技能名（仅允许 `[a-z0-9._-]`）、已存在同名目录、缺少 `SKILL.md`、文件数 > 200、总大小 > 20MB、压缩包 > 50MB；单个文件 > 2MB SHALL 跳过。来源 SHALL 记录在 `~/.config/xharness/skills-installed.json`。
 
 ### Requirement: 卸载与管理动作
 

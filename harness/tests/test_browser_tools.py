@@ -9,8 +9,8 @@
 
 from __future__ import annotations
 
-import opencopilet_harness.browser_tools as bt
-from opencopilet_harness.browser_tools import (
+import xharness_harness.browser_tools as bt
+from xharness_harness.browser_tools import (
     BROWSER_TOOLS,
     _MAX_ELEMENTS,
     _element_center,

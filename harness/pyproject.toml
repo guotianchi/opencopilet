@@ -1,7 +1,7 @@
 [project]
-name = "opencopilet-harness"
+name = "xharness-harness"
 version = "0.1.0"
-description = "OpenCopilet agent harness: Deep Agents (ReAct + Harness) execution core, bridged from Rust via stdio JSON"
+description = "XHarness agent harness: Deep Agents (ReAct + Harness) execution core, bridged from Rust via stdio JSON"
 requires-python = ">=3.12"
 dependencies = [
     "deepagents>=0.1",
@@ -35,7 +35,7 @@ build-backend = "hatchling.build"
 override-dependencies = ["mcp>=1.24,<2.0"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/opencopilet_harness"]
+packages = ["src/xharness_harness"]
 
 [dependency-groups]
 dev = [

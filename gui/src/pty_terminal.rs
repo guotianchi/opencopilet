@@ -1,6 +1,6 @@
 //! 每任务的 PTY 会话：伪终端子进程 + 最小 ANSI 终端模拟。
 //!
-//! 每个任务一个 `PtySession`：PTY 里跑 `opencopilet agent`（REPL），
+//! 每个任务一个 `PtySession`：PTY 里跑 `xharness agent`（REPL），
 //! 键盘输入直接写 PTY，PTY 输出经 [`Terminal`] 解析成字符网格渲染。
 //! 进程退出后保留最后的网格并标记 `exited`，调用方显示重启提示。
 
@@ -395,6 +395,15 @@ impl Terminal {
     }
 }
 
+/// 为 PTY 子进程补 TERM：GUI 进程由 LaunchServices 启动时通常没有 TERM，
+/// 返回 `Some("xterm-256color")`；已有有效 TERM 时返回 None（沿用父进程）。
+fn pty_term_override(existing: Option<&str>) -> Option<&'static str> {
+    match existing {
+        Some(t) if !t.is_empty() && t != "dumb" => None,
+        _ => Some("xterm-256color"),
+    }
+}
+
 /// 每任务的 PTY 会话：子进程 + 共享终端网格。
 pub struct PtySession {
     /// 共享终端网格（PTY 读线程写入，UI 渲染读取）。
@@ -436,6 +445,14 @@ impl PtySession {
         let mut cmd = CommandBuilder::new(program);
         for a in args {
             cmd.arg(a);
+        }
+        // LaunchServices 双击 .app（pkg 安装版）启动的 GUI 没有 TERM 环境变量；
+        // PTY 里的 zsh 行编辑器（ZLE）缺 TERM 时无法识别 0x7f 退格，会把它
+        // 当成普通键回显为空格（cargo run 从终端启动时继承了 TERM 所以正常）。
+        // 给子进程补一个终端类型，使 ZLE 正常绑定 backward-delete-char。
+        let term = std::env::var("TERM").unwrap_or_default();
+        if let Some(value) = pty_term_override(Some(&term)) {
+            cmd.env("TERM", value);
         }
         if let Some(dir) = cwd {
             cmd.cwd(dir);
@@ -573,6 +590,14 @@ impl Drop for PtySession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pty_term_override_fills_missing_or_dumb_term() {
+        assert_eq!(pty_term_override(None), Some("xterm-256color"));
+        assert_eq!(pty_term_override(Some("")), Some("xterm-256color"));
+        assert_eq!(pty_term_override(Some("dumb")), Some("xterm-256color"));
+        assert_eq!(pty_term_override(Some("xterm-256color")), None);
+    }
 
     #[test]
     fn plain_text_and_newlines() {

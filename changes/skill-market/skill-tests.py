@@ -1,7 +1,7 @@
 import sys, os, json, tempfile, base64
 sys.path.insert(0, "src")
 from unittest.mock import patch
-from opencopilet_harness import skills as sk
+from xharness_harness import skills as sk
 
 home = tempfile.mkdtemp()
 os.environ["HOME"] = home
@@ -71,7 +71,7 @@ assert os.path.exists(os.path.join(target, "scripts", "run.py"))
 assert not os.path.exists(os.path.join(target, "big.bin")), "超大文件应跳过"
 assert not os.path.exists(os.path.join(target, "README.md")), "目录外包不应下载"
 assert not os.path.exists(os.path.join(target, "other")), "其他技能目录不应下载"
-rec = json.load(open(os.path.join(home, ".config", "opencopilet", "skills-installed.json")))
+rec = json.load(open(os.path.join(home, ".config", "xharness", "skills-installed.json")))
 assert rec["demo"]["repo"] == "acme/skills", rec
 print("PASS 2: 安装 tar.gz 目录匹配/大小跳过/来源记录")
 
@@ -90,8 +90,8 @@ assert sk.list_installed() == []
 print("PASS 4: list 来源标签与 uninstall")
 
 # 5. 管理动作 skill.list
-from opencopilet_harness.__main__ import _handle_manage
-from opencopilet_harness.protocol import decode_line
+from xharness_harness.__main__ import _handle_manage
+from xharness_harness.protocol import decode_line
 req = decode_line(json.dumps({"type": "request", "id": "m1", "action": "skill.list", "payload": {}}))
 out = json.loads(_handle_manage(req, None))
 assert out["ok"] is True and out["data"] == [], out

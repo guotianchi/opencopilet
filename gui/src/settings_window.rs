@@ -18,7 +18,7 @@ use gpui_component::switch::Switch;
 use gpui_component::date_picker::{DatePicker, DatePickerState, DatePickerEvent};
 use gpui_component::{chart::LineChart, calendar::Date, ActiveTheme, Icon, IconName};
 
-use opencopilet_common::config;
+use xharness_common::config;
 
 /// 折线图数据点：一个时间桶的输入 / 输出 / 缓存序列值。
 struct UsagePoint {
@@ -59,7 +59,7 @@ fn usage_value_text(value: f64) -> String {
 }
 
 /// 缓存命中总览卡：时间范围内从未上报缓存时显示 —。
-fn format_cached_total(cached: u64, stats: &opencopilet_agent::harness::storage_client::UsageStats) -> String {
+fn format_cached_total(cached: u64, stats: &xharness_agent::harness::storage_client::UsageStats) -> String {
     let reported = stats
         .buckets
         .iter()
@@ -101,9 +101,9 @@ struct AboutDir {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AboutDirKind {
-    /// `~/.config/opencopilet`（配置根：config.toml / mcp.json / sessions.db）。
+    /// `~/.config/xharness`（配置根：config.toml / mcp.json / sessions.db）。
     ConfigRoot,
-    /// `~/.config/opencopilet/memory`（DeepAgent 长期记忆 AGENTS.md）。
+    /// `~/.config/xharness/memory`（DeepAgent 长期记忆 AGENTS.md）。
     Memory,
     /// `~/.agents/skills`（技能安装目录，Rust / Python 同源）。
     Skills,
@@ -238,7 +238,7 @@ pub struct SettingsWindow {
     /// 编辑器当前内容是否为磁盘最新版（编辑过则置 false，保存前重新读盘比对）。
     pub mcp_editor_dirty: bool,
     /// 技能页：已安装列表 / 搜索结果 / 来源 / 操作提示。
-    pub skill_entries: Vec<opencopilet_agent::harness::storage_client::SkillEntry>,
+    pub skill_entries: Vec<xharness_agent::harness::storage_client::SkillEntry>,
     /// 已安装列表搜索框（按名称/描述/仓库过滤）。
     pub skill_filter_input: Entity<InputState>,
     /// 技能页操作结果提示。
@@ -254,7 +254,7 @@ pub struct SettingsWindow {
     /// 用量页：粒度选择（按小时 / 按天，Select 的 String 项）。
     pub usage_granularity: Entity<SelectState<Vec<String>>>,
     /// 用量页：最近一次查询结果；None = 尚未查询。
-    pub usage_stats: Option<opencopilet_agent::harness::storage_client::UsageStats>,
+    pub usage_stats: Option<xharness_agent::harness::storage_client::UsageStats>,
     /// 用量页：查询失败提示。
     pub usage_error: Option<String>,
     /// 操作结果提示。
@@ -271,7 +271,7 @@ impl SettingsWindow {
                 cx,
             ))),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("opencopilet 设置".into()),
+                title: Some("xharness 设置".into()),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
@@ -438,7 +438,7 @@ impl SettingsWindow {
     /// 刷新已安装技能列表（调 harness skill.list；失败回落到本地扫描）。
     pub fn refresh_skill_entries(&mut self) {
         match crate::agent_session::with_dispatch(|t| {
-            opencopilet_agent::harness::storage_client::skill_list(t)
+            xharness_agent::harness::storage_client::skill_list(t)
         }) {
             Ok(list) => self.skill_entries = list,
             Err(e) => {
@@ -484,7 +484,7 @@ impl SettingsWindow {
         };
         let granularity = self.usage_granularity(cx);
         match crate::agent_session::with_dispatch(|t| {
-            opencopilet_agent::harness::storage_client::usage_stats(
+            xharness_agent::harness::storage_client::usage_stats(
                 t, start_ms, end_ms, granularity,
             )
         }) {
@@ -501,7 +501,7 @@ impl SettingsWindow {
 
 
     /// 按关键字过滤已安装技能（名称/描述/仓库，大小写不敏感）。
-    pub fn filtered_skill_entries(&self, query: &str) -> Vec<opencopilet_agent::harness::storage_client::SkillEntry> {
+    pub fn filtered_skill_entries(&self, query: &str) -> Vec<xharness_agent::harness::storage_client::SkillEntry> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return self.skill_entries.clone();
@@ -1218,12 +1218,12 @@ impl SettingsWindow {
     fn about_dirs() -> &'static [AboutDir] {
         &[
             AboutDir {
-                display: "~/.config/opencopilet/",
+                display: "~/.config/xharness/",
                 description: "配置根目录：config.toml（模型 / LangSmith / 联网搜索）、mcp.json（MCP 服务）、sessions.db（任务与会话历史 SQLite 库）",
                 kind: AboutDirKind::ConfigRoot,
             },
             AboutDir {
-                display: "~/.config/opencopilet/memory/",
+                display: "~/.config/xharness/memory/",
                 description: "DeepAgent 长期记忆：AGENTS.md（用户偏好 / 环境约定 / 长期事实，MemoryMiddleware 读写）",
                 kind: AboutDirKind::Memory,
             },
@@ -1246,14 +1246,14 @@ impl SettingsWindow {
         match kind {
             AboutDirKind::ConfigRoot => std::path::PathBuf::from(home)
                 .join(".config")
-                .join("opencopilet"),
+                .join("xharness"),
             AboutDirKind::Memory => std::path::PathBuf::from(home)
                 .join(".config")
-                .join("opencopilet")
+                .join("xharness")
                 .join("memory"),
             AboutDirKind::Skills => std::path::PathBuf::from(home).join(".agents").join("skills"),
             // 与 agent::harness::harness_dir() 同源：serve 子进程 cwd 即工作区。
-            AboutDirKind::Workspace => opencopilet_agent::harness::harness_dir(),
+            AboutDirKind::Workspace => xharness_agent::harness::harness_dir(),
         }
     }
 
@@ -1270,7 +1270,7 @@ impl SettingsWindow {
         std::process::Command::new(opener).arg(path).spawn().map(|_| ())
     }
 
-    /// 卸载 OpenCopilet。
+    /// 卸载 XHarness。
     ///
     /// 卸载需写 /Applications、/usr/local，故在 `with administrator privileges` 的 root
     /// 上下文执行 helper 脚本（弹系统密码框、root 删除文件、把成败写入本次专属状态文件）。
@@ -1317,16 +1317,16 @@ impl SettingsWindow {
              set -u\n\
              echo RUNNING > {status_path}\n\
              echo \"[helper] 脚本开始 用户=$(/usr/bin/id -u)\" >> {log_path}\n\
-             for p in /Applications/OpenCopilet.app /usr/local/bin/opencopilet /usr/local/bin/uv /usr/local/bin/uvx /usr/local/uv /usr/local/uvx /usr/local/env /usr/local/env.fish /usr/local/share/opencopilet; do\n\
+             for p in /Applications/XHarness.app /usr/local/bin/xharness /usr/local/bin/uv /usr/local/bin/uvx /usr/local/uv /usr/local/uvx /usr/local/env /usr/local/env.fish /usr/local/share/xharness; do\n\
                echo \"[helper] 删除 $p\" >> {log_path}\n\
                /bin/rm -rf \"$p\" >> {log_path} 2>&1\n\
                echo \"[helper] 删除 $p 退出=$?\" >> {log_path}\n\
              done\n\
              echo \"[helper] 移除 pkg 收据\" >> {log_path}\n\
-             /usr/sbin/pkgutil --forget com.tianruan.opencopilet >> {log_path} 2>&1 || true\n\
+             /usr/sbin/pkgutil --forget com.tianruan.xharness >> {log_path} 2>&1 || true\n\
              cp {log_path} /tmp/ocp_uninstall.log 2>/dev/null || true\n\
              chmod 666 /tmp/ocp_uninstall.log 2>/dev/null || true\n\
-             if [ -e /Applications/OpenCopilet.app ] || [ -e /usr/local/bin/opencopilet ]; then\n\
+             if [ -e /Applications/XHarness.app ] || [ -e /usr/local/bin/xharness ]; then\n\
                echo \"[helper] 结果=FAIL\" >> {log_path}\n\
                echo FAIL > {status_path}\n\
              else\n\
@@ -1381,7 +1381,7 @@ impl SettingsWindow {
                     let _ = std::process::Command::new("/usr/bin/osascript")
                         .args([
                             "-e",
-                            "display notification \"正在清理应用与依赖，请稍候…\" with title \"OpenCopilet 正在卸载\"",
+                            "display notification \"正在清理应用与依赖，请稍候…\" with title \"XHarness 正在卸载\"",
                         ])
                         .spawn();
                 }
@@ -1396,7 +1396,7 @@ impl SettingsWindow {
             let (kind, msg) = match status.as_str() {
                 "OK" => (
                     "informational",
-                    "OpenCopilet 已成功卸载（已保留 ~/.config/opencopilet 数据）",
+                    "XHarness 已成功卸载（已保留 ~/.config/xharness 数据）",
                 ),
                 "FAIL" => ("critical", "卸载失败，请查看 /tmp/ocp_uninstall.log 后重试"),
                 _ => ("critical", "卸载超时或未执行，请查看 /tmp/ocp_uninstall.log 排查"),
@@ -1562,7 +1562,7 @@ impl SettingsWindow {
                             .text_xs()
                             .text_color(rgb(0x55556a))
                             .child(format!(
-                                "opencopilet-harness v{}",
+                                "xharness-harness v{}",
                                 env!("CARGO_PKG_VERSION")
                             )),
                     )
@@ -1587,7 +1587,7 @@ impl SettingsWindow {
                             .hover(|h| h.bg(rgb(0xb02b2b)))
                             .text_sm()
                             .text_color(rgb(0xffffff))
-                            .child("卸载 OpenCopilet")
+                            .child("卸载 XHarness")
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.uninstall_app(cx);
                             })),
@@ -2148,7 +2148,7 @@ impl SettingsWindow {
                                 this.skill_status = None;
                                 this.skill_status_stale = false;
                                 let res = crate::agent_session::with_dispatch(|t| {
-                                    opencopilet_agent::harness::storage_client::skill_uninstall(t, &name)
+                                    xharness_agent::harness::storage_client::skill_uninstall(t, &name)
                                 });
                                 this.skill_status = Some(match res {
                                     Ok(()) => format!("已卸载 {name}"),
@@ -2172,7 +2172,7 @@ pub struct SkillMarketWindow {
     /// 设置窗口引用：安装成功后刷新其已安装列表。
     settings: Entity<SettingsWindow>,
     search_input: Entity<InputState>,
-    results: Vec<opencopilet_agent::harness::storage_client::SkillSearchItem>,
+    results: Vec<xharness_agent::harness::storage_client::SkillSearchItem>,
     source: Option<String>,
     status: Option<String>,
     searched: bool,
@@ -2181,7 +2181,7 @@ pub struct SkillMarketWindow {
     /// 正在安装的技能（展示「安装中…」并禁用该按钮）。
     installing: Option<String>,
     /// 后台搜索结果回传。闭包只负责回传，用 channel 让 Render 消费。
-    search_rx: Option<Receiver<Result<opencopilet_agent::harness::storage_client::SkillSearchResult, String>>>,
+    search_rx: Option<Receiver<Result<xharness_agent::harness::storage_client::SkillSearchResult, String>>>,
     /// 后台安装结果回传：(技能名, 结果错误)。
     install_rx: Option<Receiver<(String, Result<(), String>)>>,
 }
@@ -2312,7 +2312,7 @@ impl SkillMarketWindow {
         self.search_rx = Some(rx);
         std::thread::spawn(move || {
             let res = crate::agent_session::with_dispatch(|t| {
-                opencopilet_agent::harness::storage_client::skill_search(t, &q)
+                xharness_agent::harness::storage_client::skill_search(t, &q)
             })
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
@@ -2330,7 +2330,7 @@ impl SkillMarketWindow {
         let install_name = name.clone();
         std::thread::spawn(move || {
             let res = crate::agent_session::with_dispatch(|t| {
-                opencopilet_agent::harness::storage_client::skill_install(t, &repo, &install_name)
+                xharness_agent::harness::storage_client::skill_install(t, &repo, &install_name)
             })
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send((install_name, res));
@@ -2708,11 +2708,11 @@ mod tests {
             }
         }
         let root = SettingsWindow::resolve_about_dir(AboutDirKind::ConfigRoot);
-        assert_eq!(root, std::path::PathBuf::from("/tmp/fake-home-about/.config/opencopilet"));
+        assert_eq!(root, std::path::PathBuf::from("/tmp/fake-home-about/.config/xharness"));
         let memory = SettingsWindow::resolve_about_dir(AboutDirKind::Memory);
         assert_eq!(
             memory,
-            std::path::PathBuf::from("/tmp/fake-home-about/.config/opencopilet/memory")
+            std::path::PathBuf::from("/tmp/fake-home-about/.config/xharness/memory")
         );
         let skills = SettingsWindow::resolve_about_dir(AboutDirKind::Skills);
         assert_eq!(skills, std::path::PathBuf::from("/tmp/fake-home-about/.agents/skills"));
@@ -2721,7 +2721,7 @@ mod tests {
 
     #[test]
     fn filtered_skill_entries_matches_name_desc_repo() {
-        use opencopilet_agent::harness::storage_client::SkillEntry;
+        use xharness_agent::harness::storage_client::SkillEntry;
         // 纯函数过滤逻辑：不依赖 UI，用 AppState 同款 isolate 避免真实环境。
         let entries = vec![
             SkillEntry { name: "pdf".into(), description: "PDF 处理".into(), source: "market".into(), repo: Some("anthropics/skills".into()) },
@@ -2749,7 +2749,7 @@ mod tests {
         let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 隔离 HOME，构造两个技能目录 + 一个散落文件（应被忽略）。
         let dir = std::env::temp_dir().join(format!(
-            "opencopilet-skills-{}-{}",
+            "xharness-skills-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2789,7 +2789,7 @@ mod tests {
         let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // HOME 指向不存在的位置：返回空列表而不报错。
         let dir = std::env::temp_dir().join(format!(
-            "opencopilet-skills-none-{}-{}",
+            "xharness-skills-none-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

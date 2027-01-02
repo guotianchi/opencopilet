@@ -10,7 +10,7 @@ use crate::harness::protocol::{ChatMessage, ChatRequest, ModelSpec};
 fn harness_ready() -> bool {
     crate::harness::subprocess::harness_dir().join(".venv").exists()
         && crate::harness::subprocess::harness_dir()
-            .join("src/opencopilet_harness/__main__.py")
+            .join("src/xharness_harness/__main__.py")
             .exists()
 }
 

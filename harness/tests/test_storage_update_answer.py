@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 
-from opencopilet_harness.storage import Storage
+from xharness_harness.storage import Storage
 
 
 @pytest.fixture()

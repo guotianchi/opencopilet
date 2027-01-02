@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# OpenCopilet .pkg postinstall 脚本（仅安装模式）
+# XHarness .pkg postinstall 脚本（仅安装模式）
 # 由 macOS Installer 在运行本 pkg 时以 root 调用。
 #
-# 卸载走 GUI/CLI（opencopilet uninstall），不在这里做，避免“双击即卸”误删。
+# 卸载走 GUI/CLI（xharness uninstall），不在这里做，避免“双击即卸”误删。
 # 本脚本只负责：装 uv（如缺）→ 预装 GUI/系统 harness 的 Python 依赖 → 冒烟测试 → 写安装标记。
 
 set -euo pipefail
 
-APP_DEST="/Applications/OpenCopilet.app"
-CLI_BIN="/usr/local/bin/opencopilet"
-SHARE_DEST="/usr/local/share/opencopilet"
-IDENTIFIER="com.tianruan.opencopilet"
+APP_DEST="/Applications/XHarness.app"
+CLI_BIN="/usr/local/bin/xharness"
+SHARE_DEST="/usr/local/share/xharness"
+IDENTIFIER="com.tianruan.xharness"
 UV_BIN="/usr/local/bin/uv"
 GUI_HARNESS="$APP_DEST/Contents/Resources/harness"
 SYSTEM_HARNESS="$SHARE_DEST/harness"
@@ -21,15 +21,15 @@ info() { printf "    %s\n" "$*"; }
 die()  { printf "错误：%s\n" "$*" >&2; exit 1; }
 
 # 支持环境变量覆盖路径，便于测试（生产安装用默认值）
-APP_DEST="${OPENCOPILET_APP_DEST:-$APP_DEST}"
-SHARE_DEST="${OPENCOPILET_SHARE_DEST:-$SHARE_DEST}"
-CLI_BIN="${OPENCOPILET_CLI_BIN:-$CLI_BIN}"
-UV_BIN="${OPENCOPILET_UV_BIN:-$UV_BIN}"
+APP_DEST="${XHARNESS_APP_DEST:-$APP_DEST}"
+SHARE_DEST="${XHARNESS_SHARE_DEST:-$SHARE_DEST}"
+CLI_BIN="${XHARNESS_CLI_BIN:-$CLI_BIN}"
+UV_BIN="${XHARNESS_UV_BIN:-$UV_BIN}"
 GUI_HARNESS="$APP_DEST/Contents/Resources/harness"
 SYSTEM_HARNESS="$SHARE_DEST/harness"
 MARKER="$SHARE_DEST/.installed"
 
-LOG="/var/log/opencopilet-install.log"
+LOG="/var/log/xharness-install.log"
 if : >"$LOG" 2>/dev/null; then
     exec >>"$LOG" 2>&1
 fi
@@ -38,7 +38,7 @@ fi
 # 包缓存写到当前用户的 ~/.cache/uv（root 属主），之后用户账号跑 uv sync/run
 # 会因权限拒绝而失败（os error 13 / exit 2）。这里把 root 期缓存指到系统位置，
 # 并在收尾归还给普通用户，保证用户自己的缓存不被污染。
-UV_CACHE_DIR="${OPENCOPILET_UV_CACHE_DIR:-/usr/local/share/opencopilet/.uv-cache}"
+UV_CACHE_DIR="${XHARNESS_UV_CACHE_DIR:-/usr/local/share/xharness/.uv-cache}"
 export UV_CACHE_DIR
 mkdir -p "$UV_CACHE_DIR"
 # 记下当前真实用户（Installer 常以 root 运行但保留原 $HOME），收尾 chown 用。
@@ -47,7 +47,7 @@ REAL_USER="$(stat -f '%Su' "$HOME" 2>/dev/null || echo root)"
 ############################################################
 # 安装模式
 ############################################################
-step "OpenCopilet 安装中…"
+step "XHarness 安装中…"
 
 # 稳定执行 uv sync：失败时重试一次（网络抖动），并打印 venv 包数与体积便于排查。
 uv_sync() {
@@ -117,20 +117,20 @@ else
 fi
 
 # ---- 4. 冒烟测试 ----
-# opencopilet_harness 顶层 __init__ 不导入 torch/docling（在 docling_read.py 内懒加载），
-# 所以仅 import opencopilet_harness 无法发现依赖缺失；这里显式验证 torch 与 docling 存在。
+# xharness_harness 顶层 __init__ 不导入 torch/docling（在 docling_read.py 内懒加载），
+# 所以仅 import xharness_harness 无法发现依赖缺失；这里显式验证 torch 与 docling 存在。
 step "冒烟测试"
 if "$CLI_BIN" --version >/dev/null 2>&1; then
-    info "CLI  : opencopilet --version OK"
+    info "CLI  : xharness --version OK"
 else
     die "CLI 冒烟测试失败"
 fi
-if [ -d "$SYSTEM_HARNESS" ] && ( cd "$SYSTEM_HARNESS" && uv run python -c "import opencopilet_harness; import torch; import docling" ) >/dev/null 2>&1; then
+if [ -d "$SYSTEM_HARNESS" ] && ( cd "$SYSTEM_HARNESS" && uv run python -c "import xharness_harness; import torch; import docling" ) >/dev/null 2>&1; then
     info "harness : 可导入 OK（含 torch、docling）"
 else
     die "harness 依赖不完整：import 失败，请查看 $LOG"
 fi
-if [ -x "$APP_DEST/Contents/MacOS/opencopilet-gui" ]; then
+if [ -x "$APP_DEST/Contents/MacOS/xharness-gui" ]; then
     info "GUI  : 二进制就绪"
 fi
 
@@ -161,6 +161,6 @@ mkdir -p "$SHARE_DEST"
 info "已写入安装标记：$MARKER"
 
 step "完成"
-echo "OpenCopilet 已安装：GUI /Applications/OpenCopilet.app，CLI /usr/local/bin/opencopilet，harness /usr/local/share/opencopilet"
-echo "启动：双击 /Applications/OpenCopilet.app，或在终端运行 opencopilet"
-echo "卸载：运行 opencopilet uninstall（删除所有安装文件与收据，保留用户数据）"
+echo "XHarness 已安装：GUI /Applications/XHarness.app，CLI /usr/local/bin/xharness，harness /usr/local/share/xharness"
+echo "启动：双击 /Applications/XHarness.app，或在终端运行 xharness"
+echo "卸载：运行 xharness uninstall（删除所有安装文件与收据，保留用户数据）"

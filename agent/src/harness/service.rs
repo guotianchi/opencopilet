@@ -37,7 +37,7 @@ pub struct HarnessService {
 }
 
 impl HarnessService {
-    /// 启动常驻服务（cwd = harness/，`uv run python -m opencopilet_harness --serve`）。
+    /// 启动常驻服务（cwd = harness/，`uv run python -m xharness_harness --serve`）。
     pub fn start() -> Result<Self> {
         let dir = harness_dir();
         ensure_venv(&dir)?;
@@ -45,7 +45,7 @@ impl HarnessService {
         // 到 postinstall 安装的 uv（PATH 或 /usr/local/bin/uv、/usr/local/uv）。
         let uv = find_uv().with_context(|| "未检测到 uv")?;
         let mut child = Command::new(&uv)
-            .args(["run", "python", "-m", "opencopilet_harness", "--serve"])
+            .args(["run", "python", "-m", "xharness_harness", "--serve"])
             .current_dir(&dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

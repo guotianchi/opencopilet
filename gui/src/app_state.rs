@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
 use anyhow::Context;
-use opencopilet_agent::harness::storage_client::{self, TaskMessage};
+use xharness_agent::harness::storage_client::{self, TaskMessage};
 
 /// 执行模式下拉选项：快速 / 自动 / 极致。
 pub const EXECUTION_MODES: [(&str, &str, &str); 3] = [
@@ -334,7 +334,7 @@ pub struct AppState {
     pub confirms_tx: Sender<ConfirmRequest>,
     /// 每任务的 CLI PTY 会话（key = task id）。
     ///
-    /// 每个任务一个伪终端：PTY 里跑 `opencopilet agent`，键盘输入直写 PTY，
+    /// 每个任务一个伪终端：PTY 里跑 `xharness agent`，键盘输入直写 PTY，
     /// 输出经最小 ANSI 解析成字符网格。切任务不杀进程；删任务 / 关窗时 kill。
     pub cli_sessions: std::collections::HashMap<u64, crate::pty_terminal::PtySession>,
     /// 常驻服务降级横幅：服务不可用时显示（含重试动作提示）。
@@ -616,7 +616,7 @@ impl AppState {
     /// CLI 页签：取当前任务的 PTY 会话；没有则创建（启动交互式 shell）。
     ///
     /// PTY 进程在后台运行 `$SHELL -l`（缺省 `/bin/sh`）；键盘输入直接写入 PTY，
-    /// 用户可在其中执行任意 shell 命令（含 `opencopilet agent` 等）。
+    /// 用户可在其中执行任意 shell 命令（含 `xharness agent` 等）。
     /// 默认工作目录与 GUI 可执行文件同目录。
     pub fn ensure_cli_session(&mut self, id: u64) -> bool {
         if self.cli_sessions.contains_key(&id) {
@@ -697,13 +697,13 @@ fn gui_bin_dir() -> Option<std::path::PathBuf> {
         .and_then(|exe| exe.parent().map(|d| d.to_path_buf()))
 }
 
-/// 解析 `opencopilet` 可执行文件路径。
+/// 解析 `xharness` 可执行文件路径。
 ///
 /// 找法（按优先级）：
-/// 1. 与 GUI 同目录的 `opencopilet`（cargo 把两个 bin 都放在 target/debug）；
+/// 1. 与 GUI 同目录的 `xharness`（cargo 把两个 bin 都放在 target/debug）；
 /// 2. GUI 位于 `.../target/<profile>/deps` 或 `.../target/<profile>` 时，
-///    探查 `target/<profile>/opencopilet`；
-/// 3. PATH 上的 `opencopilet`（最后回落裸名，让 portable-pty 报错）。
+///    探查 `target/<profile>/xharness`；
+/// 3. PATH 上的 `xharness`（最后回落裸名，让 portable-pty 报错）。
 ///
 /// CLI 页签改为纯 shell 后不再被生产路径调用，仅测试覆盖其定位逻辑，故保留。
 #[allow(dead_code)]
@@ -713,8 +713,8 @@ fn cli_program_path() -> String {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let candidates = [
-                dir.join("opencopilet"),
-                dir.parent().map(|p| p.join("opencopilet")).unwrap_or_default(),
+                dir.join("xharness"),
+                dir.parent().map(|p| p.join("xharness")).unwrap_or_default(),
             ];
             for candidate in candidates {
                 if is_exec(&candidate) {
@@ -723,7 +723,7 @@ fn cli_program_path() -> String {
             }
         }
     }
-    "opencopilet".to_string()
+    "xharness".to_string()
 }
 
 impl AppState {
@@ -835,7 +835,7 @@ impl AppState {
     /// 任务工作区根目录（与 agent_session::run_turn 的推导一致）。
     pub fn workspace_root_for(&self, task_id: u64) -> String {
         std::env::var("HOME")
-            .map(|home| format!("{home}/OpenCopilet/workspace/task-{task_id}"))
+            .map(|home| format!("{home}/XHarness/workspace/task-{task_id}"))
             .unwrap_or_else(|_| {
                 std::env::temp_dir()
                     .join(format!("task-{task_id}"))
@@ -1005,7 +1005,7 @@ pub(crate) mod tests {
     /// 返回 HOME 临时目录供清理。
     fn isolate() -> std::path::PathBuf {
         let home = std::env::temp_dir().join(format!(
-            "opencopilet-gui-test-home-{}-{}",
+            "xharness-gui-test-home-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1015,7 +1015,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         unsafe { std::env::set_var("HOME", &home) };
-        unsafe { std::env::set_var("OPENCOPILET_NO_HARNESS", "1") };
+        unsafe { std::env::set_var("XHARNESS_NO_HARNESS", "1") };
         home
     }
 
@@ -1137,22 +1137,22 @@ pub(crate) mod tests {
     #[test]
     fn cli_program_path_prefers_sibling_binary() {
         // cargo test 的 current_exe 在 target/debug/deps/，同目录不会有
-        // opencopilet；应继续探查上一级 target/debug/opencopilet。
+        // xharness；应继续探查上一级 target/debug/xharness。
         let p = super::cli_program_path();
         assert!(!p.is_empty());
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let sibling = dir.join("opencopilet");
+                let sibling = dir.join("xharness");
                 let parent_sibling = dir
                     .parent()
-                    .map(|d| d.join("opencopilet"))
+                    .map(|d| d.join("xharness"))
                     .unwrap_or_default();
                 if sibling.is_file() {
                     assert_eq!(p, sibling.to_string_lossy());
                 } else if parent_sibling.is_file() {
                     assert_eq!(p, parent_sibling.to_string_lossy());
                 } else {
-                    assert_eq!(p, "opencopilet");
+                    assert_eq!(p, "xharness");
                 }
             }
         }
@@ -1165,7 +1165,7 @@ pub(crate) mod tests {
 
         let mut s = AppState::new();
         s.new_task();
-        // ensure_cli_session 创建 PTY；spawn 失败时返回 false（无 opencopilet 可执行文件）。
+        // ensure_cli_session 创建 PTY；spawn 失败时返回 false（无 xharness 可执行文件）。
         let created = s.ensure_cli_session(1);
         if created {
             // 等待会话建立后写入 Ctrl-D 退出 REPL（agent 子命令未配置模型会直接退出）。

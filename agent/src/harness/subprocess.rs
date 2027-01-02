@@ -1,4 +1,4 @@
-//! 子进程宿主：spawn `uv run python -m opencopilet_harness`，收发事件行。
+//! 子进程宿主：spawn `uv run python -m xharness_harness`，收发事件行。
 //!
 //! CLI 每次请求一个子进程（接受冷启动）；GUI 常驻服务在 service.rs（期 3）。
 
@@ -11,14 +11,14 @@ use anyhow::{Context, Result};
 use super::protocol::{parse_event_line, ChatRequest, HarnessEvent};
 
 /// harness/ 目录的定位，按优先级：
-/// 1. 环境变量 `OPENCOPILET_HARNESS_DIR`（安装/系统显式指定）；
+/// 1. 环境变量 `XHARNESS_HARNESS_DIR`（安装/系统显式指定）；
 /// 2. 打包进 `.app` 的 `Contents/Resources/harness`（GUI 双击运行场景）；
 /// 3. 源码仓库里与 agent crate 同级（仓库根/harness）。
 pub fn harness_dir() -> std::path::PathBuf {
-    if let Ok(dir) = std::env::var("OPENCOPILET_HARNESS_DIR") {
+    if let Ok(dir) = std::env::var("XHARNESS_HARNESS_DIR") {
         return std::path::PathBuf::from(dir);
     }
-    // 当前可执行文件位于 `<X>.app/Contents/MacOS/opencopilet-gui` 时，
+    // 当前可执行文件位于 `<X>.app/Contents/MacOS/xharness-gui` 时，
     // harness 随 .app 打包在 `Contents/Resources/harness`。
     if let Ok(exe) = std::env::current_exe() {
         if let (Some(bin_dir), Some(contents_dir)) = (exe.parent(), exe.parent().and_then(|d| d.parent())) {
@@ -104,7 +104,7 @@ impl HarnessSubprocess {
         ensure_venv(&dir)?;
         let uv = find_uv().with_context(|| "未检测到 uv")?;
         let mut child = Command::new(&uv)
-            .args(["run", "python", "-m", "opencopilet_harness"])
+            .args(["run", "python", "-m", "xharness_harness"])
             .current_dir(&dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

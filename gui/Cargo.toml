@@ -1,17 +1,17 @@
 [package]
-name = "opencopilet-gui"
+name = "xharness-gui"
 version = "0.1.0"
 edition = "2024"
 
 [[bin]]
-name = "opencopilet-gui"
+name = "xharness-gui"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-opencopilet-common = { path = "../common" }
-opencopilet-agent = { path = "../agent" }
-opencopilet-mcp = { path = "../mcp" }
+xharness-common = { path = "../common" }
+xharness-agent = { path = "../agent" }
+xharness-mcp = { path = "../mcp" }
 gpui = "0.3"
 # font-kit feature 启用 macOS 文本渲染（缺它时文字静默不显示）；
 # runtime_shaders 在无完整 Xcode（缺 metal 编译器）的机器上运行时编译 shader。
@@ -28,7 +28,7 @@ gpui-kit-assets = { git = "https://github.com/longbridge/gpui-component", rev = 
 jiff = { version = "1.0", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
-# CLI 页签：伪终端（PTY）承载 opencopilet 交互进程，替代原先的捕获输出模式。
+# CLI 页签：伪终端（PTY）承载 xharness 交互进程，替代原先的捕获输出模式。
 portable-pty = "0.8"
 # 设置窗口内直接编辑 config.toml（读盘 + 保存前校验）。
 toml.workspace = true

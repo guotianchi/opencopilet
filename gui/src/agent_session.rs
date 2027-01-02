@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc::Sender};
 
 use anyhow::Context;
-use opencopilet_agent::harness::{
+use xharness_agent::harness::{
     ChatMessage, ChatRequest, HarnessEvent, HarnessService, ModelSpec, StopConditions,
     storage_client,
 };
-use opencopilet_common::config;
+use xharness_common::config;
 
 use crate::app_state::{ConfirmReply, ConfirmRequest};
 
@@ -84,8 +84,8 @@ fn registry() -> &'static Registry {
 ///
 /// 返回 true 表示服务可用（新建或已存活的连接）；false 表示启动失败。
 fn ensure_dispatcher() -> Result<(), String> {
-    // 测试模式：不起真实 Python 服务（OPENCOPILET_NO_HARNESS=1）。
-    if std::env::var("OPENCOPILET_NO_HARNESS").as_deref() == Ok("1") {
+    // 测试模式：不起真实 Python 服务（XHARNESS_NO_HARNESS=1）。
+    if std::env::var("XHARNESS_NO_HARNESS").as_deref() == Ok("1") {
         return Err("测试模式：Harness 服务已禁用".into());
     }
     let mut guard = shared_service().lock().unwrap_or_else(|e| e.into_inner());
@@ -235,7 +235,7 @@ fn manage_call(
 /// GUI 侧管理动作传输：实现 storage_client::ManageTransport，事件经分发线程。
 pub struct DispatcherTransport;
 
-impl opencopilet_agent::harness::storage_client::ManageTransport for DispatcherTransport {
+impl xharness_agent::harness::storage_client::ManageTransport for DispatcherTransport {
     fn manage_call(&mut self, action: &str, payload: Option<serde_json::Value>) -> anyhow::Result<HarnessEvent> {
         manage_call(action, payload, std::time::Duration::from_secs(10))
     }
@@ -496,7 +496,7 @@ fn run_turn(
     cancel: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let model = resolve_model(model_name.as_deref()).map_err(anyhow::Error::msg)?;
-    let mcp_specs: Vec<opencopilet_agent::harness::McpServerSpec> = config::load_mcp_servers()
+    let mcp_specs: Vec<xharness_agent::harness::McpServerSpec> = config::load_mcp_servers()
         .map(|file| file.to_server_map())
         .unwrap_or_default()
         .iter()
@@ -505,7 +505,7 @@ fn run_turn(
             if !entry.token.is_empty() {
                 headers.insert("Authorization".to_string(), format!("Bearer {}", entry.token));
             }
-            opencopilet_agent::harness::McpServerSpec {
+            xharness_agent::harness::McpServerSpec {
                 name: name.clone(),
                 url: entry.url.clone(),
                 headers,
@@ -524,7 +524,7 @@ fn run_turn(
         "browser_type".to_string(),
     ];
     let workspace = std::env::var("HOME")
-        .map(|home| format!("{home}/OpenCopilet/workspace/task-{task_id}"))
+        .map(|home| format!("{home}/XHarness/workspace/task-{task_id}"))
         .unwrap_or_else(|_| std::env::temp_dir().join(format!("task-{task_id}")).to_string_lossy().into_owned());
     let workspace_for_events = workspace.clone();
 
@@ -966,18 +966,15 @@ fn pick_final_files(
         let pool = if non_helper.is_empty() { pool } else { &non_helper };
         return pool.clone();
     }
-    // 回退：优先在「非脚本产物」里取最后生成的 1 个；若全是脚本（例如用户
-    // 就是要求写脚本），才从脚本里取，避免把生成 docx/pptx 的辅助脚本展示为卡片。
+    // 回退：只在「非脚本产物」里取最后生成的 1 个（最新交付物）。
+    // 全是辅助脚本时（例如纯问答中用脚本抓数据、未交付任何文件）不发卡片，
+    // 避免把 fetch_weather_now.py 这类中间脚本误当成交付物；
+    // 用户明确要脚本时回答会点名脚本名，走上面的 mentioned 分支。
     let non_helper: Vec<&(usize, String)> = produced
         .iter()
         .filter(|(_, path)| !is_helper_source(path))
         .collect();
-    let pool = if non_helper.is_empty() {
-        produced.iter().collect::<Vec<_>>()
-    } else {
-        non_helper
-    };
-    let last = pool
+    let last = non_helper
         .into_iter()
         .max_by_key(|(seq, _)| *seq)
         .map(|(_, path)| path.clone());
@@ -1324,10 +1321,14 @@ mod tests {
             pick_final_files(&produced, "已完成，请查看结果。"),
             vec!["/ws/report.docx".to_string()]
         );
-        // 用户就是要求写脚本时：全是脚本，仍可回退
+        // 全是辅助脚本且回答未点名（回归：问「北京今天天气」只写了 fetch_weather_now.py）
+        // → 纯问答无交付物，不发文件卡片。
+        let scripts = vec![(1, "/ws/fetch_weather_now.py".to_string())];
+        assert!(pick_final_files(&scripts, "今天北京最高 3℃，夜间 -6℃，无降水。").is_empty());
+        // 用户明确要脚本且回答点名 → 走 mentioned 分支，仍展示卡片。
         let scripts = vec![(1, "/ws/tool.py".to_string())];
         assert_eq!(
-            pick_final_files(&scripts, "脚本已写好。"),
+            pick_final_files(&scripts, "脚本已写好：tool.py"),
             vec!["/ws/tool.py".to_string()]
         );
     }

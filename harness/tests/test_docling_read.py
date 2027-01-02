@@ -16,8 +16,8 @@ import tempfile
 
 import pytest
 
-from opencopilet_harness.agent_factory import DoclingShellBackend
-from opencopilet_harness.docling_read import (
+from xharness_harness.agent_factory import DoclingShellBackend
+from xharness_harness.docling_read import (
     MAX_MARKDOWN_BYTES,
     convert_document_or_error,
     is_docling_supported,
@@ -107,7 +107,7 @@ class TestConversion:
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 class TestTruncation:
     def test_oversized_markdown_truncated(self, tmp_path, monkeypatch):
-        import opencopilet_harness.docling_read as dr
+        import xharness_harness.docling_read as dr
 
         path = str(tmp_path / "big.docx")
         _make_docx(path)

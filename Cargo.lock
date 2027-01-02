@@ -4176,79 +4176,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "opencopilet-agent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "opencopilet-common",
- "opencopilet-mcp",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "opencopilet-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "opencopilet-agent",
- "opencopilet-common",
- "opencopilet-mcp",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "opencopilet-common"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "opencopilet-gui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "gpui",
- "gpui-component",
- "gpui-kit-assets",
- "gpui_platform",
- "jiff 1.1.1",
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "opencopilet-agent",
- "opencopilet-common",
- "opencopilet-mcp",
- "portable-pty",
- "raw-window-handle",
- "serde",
- "serde_json",
- "tokio",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "opencopilet-mcp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "opencopilet-common",
- "reqwest 0.13.5",
- "rmcp",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7621,6 +7548,79 @@ dependencies = [
  "libc",
  "quick-xml",
  "x11",
+]
+
+[[package]]
+name = "xharness-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+ "xharness-common",
+ "xharness-mcp",
+]
+
+[[package]]
+name = "xharness-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde_json",
+ "tokio",
+ "xharness-agent",
+ "xharness-common",
+ "xharness-mcp",
+]
+
+[[package]]
+name = "xharness-common"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "xharness-gui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "gpui-component",
+ "gpui-kit-assets",
+ "gpui_platform",
+ "jiff 1.1.1",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "portable-pty",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml 0.8.23",
+ "xharness-agent",
+ "xharness-common",
+ "xharness-mcp",
+]
+
+[[package]]
+name = "xharness-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "reqwest 0.13.5",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tokio",
+ "xharness-common",
 ]
 
 [[package]]
